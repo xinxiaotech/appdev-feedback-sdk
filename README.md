@@ -18,6 +18,11 @@ Reports (screenshot, note, voice note and its transcript, device details) show u
 REST API. Connect the key to an app imported from GitHub on AppDev and its agent triages the reports, fixes what it
 can, ships a test build and replies.
 
+## Fixes without a store build (Match JSX apps)
+
+Apps built on Match JSX can take a fix straight from a reply: the person taps **Try the fix** and the app loads the
+patched screens through its `onPatch` handler. See [MATCH_PATCH.md](MATCH_PATCH.md).
+
 ## By hand
 
 ```swift

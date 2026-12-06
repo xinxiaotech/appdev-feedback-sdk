@@ -18,4 +18,37 @@ Options: `AppDevFeedback.askContact = true` (optional email/name field), `voiceE
 
 **How replies appear:** on start, on each resume, and every minute for ten minutes after a send, it asks `GET /feedback/v1/{key}/replies` with the install token. A new reply shows once, as a small banner at the top of the app ("<App> replied" and its first line) that goes after 6 s; a tap opens that conversation (the list under it). Several at once make one "N new replies" banner that opens the list. Nothing pops up while the feedback sheet is open; with the chat open, it just refreshes.
 
+**Fixes to try (Match JSX patches):** for an app built on Match JSX (TSX screens bundled to JavaScript, rendered natively), a reply can carry a patch instead of a test build: a few JS bundles that fix some screens, which the app itself loads in place of its own. The SDK stays generic: it fetches the patch and checks it, the app loads it. Three members:
+
+- `AppDevFeedback.onPatch: ((AppDevFeedbackPatch) -> Boolean)?`: loads a patch; return `true` when the app took it. `AppDevFeedbackPatch` has `id` (`mp_…`), `screens` (screen ids), `bundles` (screen id → the bundle's bytes) and `manifest` (the manifest JSON as fetched).
+- `AppDevFeedback.onPatchRevert: ((String) -> Unit)?`: go back to the app's own bundles for that patch id.
+- `AppDevFeedback.activePatch: String?` (read-only): the patch the person is trying, or `null`. Kept across launches (with its conversation), so keep your override across launches too.
+
+Both handlers are called on the main thread. In the conversation, a makers' bubble with a patch shows a "Try the fix" pill (without `onPatch`, just "This fix comes with the next update"). A tap shows "Getting the fix…" while the SDK downloads the manifest and every bundle off the main thread and **checks them itself**: the manifest must be for that patch, every bundle's `id` must be one of the patch's `screens`, and the SHA-256 of its bytes must equal the manifest's `sha256`; otherwise "The fix could not be checked" and `onPatch` is never called. A download failure, or `onPatch` returning `false`, says "The fix could not be loaded" and the pill comes back. Once taken, the bubble says "You're trying this fix" with a "Go back" pill (calls `onPatchRevert`), a line under it asks "Does it work? Tell them below.", and the conversation's row in the list says "Trying a fix". One patch at a time: trying another first calls `onPatchRevert` for the old one. The banner for such a reply says "<App> sent a fix".
+
+A handler for an app with an over-the-air bundle store (which already verifies and smoke-renders bundles):
+
+```kotlin
+AppDevFeedback.onPatch = { patch ->
+    val dir = File(filesDir, "matchjsx/override/${patch.id}").apply { deleteRecursively(); mkdirs() }
+    patch.bundles.forEach { (screen, js) -> File(dir, "$screen.js").writeBytes(js) }
+    // your renderer's own check: every bundle loads and renders before any screen switches to it
+    if (bundleStore.validate(dir, patch.screens)) {
+        bundleStore.useOverride(patch.id, dir, patch.screens)   // persisted: survives a relaunch
+        patch.screens.forEach { screenHost.reload(it) }
+        true
+    } else {
+        dir.deleteRecursively()
+        false
+    }
+}
+AppDevFeedback.onPatchRevert = { id ->
+    bundleStore.clearOverride(id)
+    File(filesDir, "matchjsx/override/$id").deleteRecursively()
+    screenHost.reloadAll()
+}
+```
+
+The wire: a team message's (or reply's) `build` with a `patch` (`{"id","screens","manifest"}`, `"platform": null` for any platform) is a patch, never an install link. `GET <manifest>` → `{"schemaVersion":1,"patch","at","note","bundles":[{"id","version","minSchema","sha256","bytes","url"}]}`; each `url` gives the bundle's bytes. URLs must be https (plain http only when the SDK's `server` is http). Limits: 8 MB a bundle, 24 MB a patch.
+
 **Endpoints the chat uses** (all with the install token): `GET {base}/threads?token=`, `GET {base}/threads/{id}/screenshot?token=` (thumbnails, kept in memory), `POST {base}/threads/{id}/messages` with `{"token","text"}`, where `{base}` is `{server}/feedback/v1/{key}`. Read state stays on the phone (`SharedPreferences` "appdev.feedback").

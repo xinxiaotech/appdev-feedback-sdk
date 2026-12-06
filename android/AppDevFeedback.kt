@@ -5,6 +5,7 @@
 //
 //   AppDevFeedback.start(application, key = "fb_...")
 //   AppDevFeedback.showConversations(activity)   // the person's feedback and the makers' replies
+//   AppDevFeedback.onPatch = { patch -> myBundleStore.tryOverride(patch) }   // optional: "Try the fix"
 //
 // Shake detection follows the idea of Square's seismic (sustained acceleration over a short
 // window, not a single spike); capture follows the PixelCopy-with-draw-fallback approach used by
@@ -91,6 +92,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -101,8 +103,11 @@ import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.DateFormat
 import java.text.SimpleDateFormat
@@ -136,6 +141,23 @@ object AppDevFeedback {
      * manifest also asks for android.permission.RECORD_AUDIO.
      */
     @JvmStatic @Volatile var voiceEnabled: Boolean = true
+
+    /**
+     * Loads a fix the makers sent in a reply: a Match JSX patch, JavaScript bundles for some of
+     * the app's screens. The SDK has fetched every bundle and checked its SHA-256 against the
+     * patch's manifest before this is called. Return true when the app took it (it then shows
+     * those screens from the patch), false when it could not. Called on the main thread.
+     * Without a handler, a reply with a fix says "This fix comes with the next update".
+     */
+    @JvmStatic @Volatile var onPatch: ((AppDevFeedbackPatch) -> Boolean)? = null
+
+    /** Goes back to the app's own bundles for the patch with this id. Called on the main thread. */
+    @JvmStatic @Volatile var onPatchRevert: ((String) -> Unit)? = null
+
+    /** The id of the patch the person is trying, or null. Kept across launches; one at a time. */
+    @JvmStatic @Volatile var activePatch: String? = null
+        private set
+    @Volatile private var activePatchThread: String? = null
 
     /** Open the feedback screen when the phone is shaken. */
     @JvmStatic var shakeEnabled: Boolean = true
@@ -171,6 +193,7 @@ object AppDevFeedback {
         if (app == null) {
             app = application
             application.registerActivityLifecycleCallbacks(Lifecycle)
+            restorePatch(application)
         }
         flushOutbox()
         fetchReplies()
@@ -1189,7 +1212,11 @@ object AppDevFeedback {
             val c = Palette(activity)
             val app = Ui.appLabel(activity)
             val one = all.singleOrNull()
-            val title = if (one != null) "$app replied" else "${all.size} new replies"
+            val title = when {
+                one == null -> "${all.size} new replies"
+                one.patch != null -> "$app sent a fix"
+                else -> "$app replied"
+            }
             val preview = one?.text?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: "Tap to read them."
 
             val card = LinearLayout(activity).apply {
@@ -1433,6 +1460,13 @@ object AppDevFeedback {
             note.visibility = if (text == null) View.GONE else View.VISIBLE
         }
 
+        /** A fix started or stopped loading, was taken, failed or was undone: draw what shows it again. */
+        fun patchesChanged() {
+            if (!alive()) return
+            val t = talk
+            if (t != null) t.redrawPatches() else renderList()
+        }
+
         fun refresh() {
             if (loading || !alive()) return
             val url = base() ?: return
@@ -1614,6 +1648,10 @@ object AppDevFeedback {
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, w, 1f))
+            val trying = activePatch != null && activePatchThread == t.id
+            if (trying) {
+                bottom.addView(TextView(activity).also { chip(it, "Trying a fix") }, LinearLayout.LayoutParams(w, w).apply { leftMargin = dp(8) })
+            }
             if (t.status == "fixed") {
                 bottom.addView(TextView(activity).also { chip(it, "Fixed") }, LinearLayout.LayoutParams(w, w).apply { leftMargin = dp(8) })
             }
@@ -1626,6 +1664,7 @@ object AppDevFeedback {
             row.addView(col, LinearLayout.LayoutParams(0, w, 1f).apply { leftMargin = dp(16) })
             row.contentDescription = buildString {
                 append(t.title).append(", ").append(Ui.stamp(t.last)).append(". ").append(preview)
+                if (trying) append(". Trying a fix")
                 if (t.status == "fixed") append(". Fixed")
                 if (unread) append(". New reply")
             }
@@ -1633,6 +1672,9 @@ object AppDevFeedback {
         }
 
         // ---- one conversation ----
+
+        /** A fix in a makers' bubble: its box in the bubble, and the hint line under the bubble. */
+        private class PatchUi(val patch: FeedbackWire.Patch, val box: LinearLayout, val hint: TextView)
 
         private inner class Talk(val id: String) {
             val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -1645,6 +1687,7 @@ object AppDevFeedback {
             private val pending = ArrayList<View>() // their messages on the way, at the end
             private var drawn: String? = null
             private var atBottom = true
+            private val patchUis = ArrayList<PatchUi>() // the fixes in the makers' bubbles drawn now
             private val widest = min((activity.resources.displayMetrics.widthPixels * 0.78f).roundToInt(), dp(360))
 
             init {
@@ -1714,6 +1757,7 @@ object AppDevFeedback {
                 val first = drawn == null
                 drawn = sig
                 content.removeAllViews()
+                patchUis.clear()
                 append(report(t))
                 for (msg in t.messages) append(message(msg))
                 for (p in pending) append(p)
@@ -1809,8 +1853,14 @@ object AppDevFeedback {
                 val mine = !msg.fromTeam
                 val b = bubble(mine)
                 b.addView(said(msg.text, mine))
+                val patch = msg.patch
                 val link = msg.installLink
-                if (!mine && link != null) {
+                var ui: PatchUi? = null
+                if (!mine && patch != null) {
+                    val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.START }
+                    b.addView(box, LinearLayout.LayoutParams(w, w).apply { topMargin = dp(10) })
+                    ui = PatchUi(patch, box, small("Does it work? Tell them below."))
+                } else if (!mine && link != null) {
                     val bg = GradientDrawable().apply { setColor(c.primary) }
                     b.addView(TextView(activity).apply {
                         this.text = "Install test build"
@@ -1819,7 +1869,86 @@ object AppDevFeedback {
                         setOnClickListener { Ui.openLink(activity, link) }
                     }, LinearLayout.LayoutParams(w, dp(40)).apply { topMargin = dp(10) })
                 }
-                return line(mine, if (mine) null else "$app team", b, meta)
+                val shown = line(mine, if (mine) null else "$app team", b, meta)
+                ui?.let {
+                    shown.addView(it.hint, LinearLayout.LayoutParams(w, w).apply { setMargins(dp(12), dp(2), dp(12), 0) })
+                    patchUis.add(it)
+                    drawPatch(it)
+                }
+                return shown
+            }
+
+            fun redrawPatches() {
+                patchUis.forEach { drawPatch(it) }
+                if (atBottom) toBottom()
+            }
+
+            /** What a fix in a bubble shows: Try the fix, getting it, trying it (Go back), or no handler. */
+            private fun drawPatch(ui: PatchUi) {
+                val p = ui.patch
+                val box = ui.box
+                box.removeAllViews()
+                val active = activePatch == p.id
+                ui.hint.visibility = if (active && p.id in patchTried) View.VISIBLE else View.GONE
+                when {
+                    active -> {
+                        box.addView(TextView(activity).apply {
+                            text = "You're trying this fix"
+                            setTextColor(c.onSurface)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                            typeface = medium
+                        }, LinearLayout.LayoutParams(w, w))
+                        val bg = GradientDrawable().apply { setColor(c.secondaryContainer) }
+                        box.addView(TextView(activity).apply {
+                            text = "Go back"
+                            setTextColor(c.onSecondaryContainer)
+                            stylePill(this, bg, c.onSecondaryContainer)
+                            setOnClickListener {
+                                revertPatch(activity.applicationContext, p.id)
+                                patchesChanged()
+                            }
+                        }, LinearLayout.LayoutParams(w, dp(40)).apply { topMargin = dp(8) })
+                    }
+                    onPatch == null -> box.addView(small("This fix comes with the next update"), LinearLayout.LayoutParams(w, w))
+                    p.id in patchLoading -> {
+                        // the pill, disabled, with a spinner in it
+                        val pill = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setColor(withAlpha(c.onSurface, 0.12f)) }
+                            setPadding(dp(16), 0, dp(24), 0)
+                            contentDescription = "Getting the fix…"
+                        }
+                        pill.addView(ProgressBar(activity).apply {
+                            isIndeterminate = true
+                            indeterminateTintList = ColorStateList.valueOf(c.onSurfaceVariant)
+                        }, LinearLayout.LayoutParams(dp(18), dp(18)))
+                        pill.addView(TextView(activity).apply {
+                            text = "Getting the fix…"
+                            setTextColor(c.onSurfaceVariant)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                            typeface = medium
+                        }, LinearLayout.LayoutParams(w, w).apply { leftMargin = dp(8) })
+                        box.addView(pill, LinearLayout.LayoutParams(w, dp(40)))
+                    }
+                    else -> {
+                        val bg = GradientDrawable().apply { setColor(c.primary) }
+                        box.addView(TextView(activity).apply {
+                            text = "Try the fix"
+                            setTextColor(c.onPrimary)
+                            stylePill(this, bg, c.onPrimary)
+                            setOnClickListener { tryPatch(activity.applicationContext, this@Talk.id, p) }
+                        }, LinearLayout.LayoutParams(w, dp(40)))
+                        patchErrors[p.id]?.let { why ->
+                            box.addView(TextView(activity).apply {
+                                text = why
+                                setTextColor(c.error)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                                maxWidth = widest - dp(28)
+                            }, LinearLayout.LayoutParams(w, w).apply { topMargin = dp(6) })
+                        }
+                    }
+                }
             }
 
             private fun send() {
@@ -2019,6 +2148,126 @@ object AppDevFeedback {
         p.edit().putLong("replyAt", fresh.maxOf { it.at }).apply()
     }
 
+    // ---- fixes (Match JSX patches) -------------------------------------------------------------
+
+    private const val PATCH_FAILED = "The fix could not be loaded"
+    private const val PATCH_UNCHECKED = "The fix could not be checked"
+
+    // the chat draws from these; main thread
+    private val patchLoading = HashSet<String>() // patch ids being fetched
+    private val patchErrors = HashMap<String, String>() // patch id -> why its last try failed
+    private val patchTried = HashSet<String>() // tried in this run: its bubble asks whether it works
+
+    private fun restorePatch(c: Context) {
+        val saved = try { JSONObject(prefs(c).getString("patch", null) ?: return) } catch (e: org.json.JSONException) { return }
+        activePatch = saved.optString("id").takeIf { it.isNotEmpty() }
+        activePatchThread = saved.optString("thread").takeIf { it.isNotEmpty() }
+    }
+
+    private fun setActivePatch(c: Context, id: String?, thread: String?) {
+        activePatch = id
+        activePatchThread = if (id == null) null else thread
+        val e = prefs(c).edit()
+        if (id == null) e.remove("patch") else e.putString("patch", JSONObject().put("id", id).put("thread", thread ?: JSONObject.NULL).toString())
+        e.apply()
+    }
+
+    /** "Try the fix": fetch and check it off the main thread, then hand it to [onPatch]. Main thread. */
+    private fun tryPatch(c: Context, thread: String, p: FeedbackWire.Patch) {
+        if (p.id in patchLoading || activePatch == p.id) return
+        patchLoading.add(p.id)
+        patchErrors.remove(p.id)
+        chat?.patchesChanged()
+        chatIo.execute {
+            var got: AppDevFeedbackPatch? = null
+            var why: String? = null
+            try {
+                got = loadPatch(p)
+            } catch (e: FeedbackWire.PatchCheckFailed) {
+                Log.w(TAG, "fix ${p.id}: ${e.message}")
+                why = PATCH_UNCHECKED
+            } catch (e: IOException) {
+                Log.w(TAG, "fix ${p.id}: ${e.javaClass.simpleName}")
+                why = PATCH_FAILED
+            } catch (e: OutOfMemoryError) {
+                why = PATCH_FAILED
+            }
+            val loaded = got
+            val failed = why
+            main.post {
+                patchLoading.remove(p.id)
+                val err = failed ?: loaded?.let { applyPatch(c, thread, it) } ?: PATCH_FAILED
+                if (err.isNotEmpty()) patchErrors[p.id] = err
+                chat?.patchesChanged()
+            }
+        }
+    }
+
+    /** Hands [p] to the app: "" when it took it, else what to say. Only one is active: the old one goes first. Main thread. */
+    private fun applyPatch(c: Context, thread: String, p: AppDevFeedbackPatch): String {
+        val handler = onPatch ?: return PATCH_FAILED
+        activePatch?.takeIf { it != p.id }?.let { revertPatch(c, it) }
+        val took = try { handler(p) } catch (e: RuntimeException) {
+            Log.w(TAG, "onPatch threw ${e.javaClass.simpleName}")
+            false
+        }
+        if (!took) return PATCH_FAILED
+        setActivePatch(c, p.id, thread)
+        patchTried.add(p.id)
+        return ""
+    }
+
+    /** "Go back": the app returns to its own bundles. Main thread. */
+    private fun revertPatch(c: Context, id: String) {
+        try { onPatchRevert?.invoke(id) } catch (e: RuntimeException) { Log.w(TAG, "onPatchRevert threw ${e.javaClass.simpleName}") }
+        if (activePatch == id) setActivePatch(c, null, null)
+        patchTried.remove(id)
+    }
+
+    /** The manifest, then every bundle in it, each checked against its SHA-256. Off the main thread. */
+    private fun loadPatch(p: FeedbackWire.Patch): AppDevFeedbackPatch {
+        val allowHttp = server.startsWith("http://") // a studio on a local network, never a public one
+        if (!FeedbackWire.fetchable(p.manifest, allowHttp)) throw FeedbackWire.PatchCheckFailed("manifest URL")
+        val manifest = String(fetchBytes(p.manifest, FeedbackWire.MAX_MANIFEST_BYTES), Charsets.UTF_8)
+        val bundles = LinkedHashMap<String, ByteArray>()
+        var total = 0L
+        for (entry in FeedbackWire.patchBundles(manifest, p, allowHttp)) {
+            val bytes = fetchBytes(entry.url, FeedbackWire.MAX_BUNDLE_BYTES)
+            FeedbackWire.checkBundle(entry, bytes)
+            total += bytes.size
+            if (total > FeedbackWire.MAX_PATCH_BYTES) throw FeedbackWire.PatchCheckFailed("too large")
+            bundles[entry.id] = bytes
+        }
+        return AppDevFeedbackPatch(p.id, p.screens.toList(), java.util.Collections.unmodifiableMap(bundles), manifest)
+    }
+
+    /** GET [url]'s body: at most [limit] bytes (more is a check failure), an IOException unless 200. */
+    private fun fetchBytes(url: String, limit: Long): ByteArray {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 30_000
+            conn.readTimeout = 60_000
+            val code = conn.responseCode
+            if (code != 200) throw IOException("HTTP $code")
+            if (conn.contentLengthLong > limit) throw FeedbackWire.PatchCheckFailed("too large")
+            conn.inputStream.use { s ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = s.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > limit) throw FeedbackWire.PatchCheckFailed("too large")
+                    out.write(buf, 0, n)
+                }
+                return out.toByteArray()
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun fetchImage(url: String): Pair<Int, ByteArray?> {
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
@@ -2124,14 +2373,36 @@ object AppDevFeedback {
     }
 }
 
+/**
+ * A fix the app's makers sent in a reply (a Match JSX patch), handed to [AppDevFeedback.onPatch]
+ * once every bundle has been fetched and its SHA-256 checked against the manifest.
+ * [bundles]: screen id -> the bundle's JavaScript bytes; [manifest]: the manifest JSON as fetched.
+ */
+class AppDevFeedbackPatch(val id: String, val screens: List<String>, val bundles: Map<String, ByteArray>, val manifest: String)
+
 /** The wire format and the outbox: no Android types, so it runs (and is tested) on a plain JVM. */
 internal object FeedbackWire {
     enum class Outcome { SENT, RETRY, DROP }
 
-    class Reply(val id: String, val feedback: String?, val number: Int?, val text: String, val at: Long, val installLink: String?)
+    /** [patch]: a fix the reply carries instead of a test build link. */
+    class Reply(val id: String, val feedback: String?, val number: Int?, val text: String, val at: Long, val installLink: String?, val patch: Patch? = null)
+
+    /** A Match JSX patch: JS bundles that fix [screens] of the app, listed in the manifest at [manifest] (a URL). */
+    class Patch(val id: String, val screens: List<String>, val manifest: String)
+
+    /** One bundle a patch's manifest lists. */
+    class PatchBundle(val id: String, val sha256: String, val url: String)
+
+    /** The patch did not hold up: its manifest does not match it, or a bundle's bytes are not the ones it lists. */
+    class PatchCheckFailed(why: String) : Exception(why)
+
+    const val MAX_MANIFEST_BYTES = 256L * 1024
+    const val MAX_BUNDLE_BYTES = 8L * 1024 * 1024
+    const val MAX_PATCH_BYTES = 24L * 1024 * 1024
+    private val HEX64 = Regex("[0-9a-f]{64}")
 
     /** One message after a report: [fromTeam] the makers' reply, else the person's own. */
-    class Message(val id: String, val fromTeam: Boolean, val text: String, val at: Long, val installLink: String?)
+    class Message(val id: String, val fromTeam: Boolean, val text: String, val at: Long, val installLink: String?, val patch: Patch? = null)
 
     /** One report and what came after it, oldest first. */
     class Conversation(
@@ -2194,23 +2465,71 @@ internal object FeedbackWire {
             val text = str(r, "text") ?: continue
             val at = r.optLong("at", 0L)
             if (at <= 0L) continue
-            out.add(Reply(str(r, "id") ?: "", str(r, "feedback"), if (r.isNull("number")) null else r.optInt("number"), text, at, installLink(r)))
+            out.add(Reply(str(r, "id") ?: "", str(r, "feedback"), if (r.isNull("number")) null else r.optInt("number"), text, at, installLink(r), patch(r)))
         }
         return out
     }
 
-    /** A test build's link, when it is for Android or for no platform in particular. */
+    /** The reply's build, when it is for Android or for no platform in particular. */
+    private fun build(o: JSONObject): JSONObject? =
+        o.optJSONObject("build")?.takeIf { b -> str(b, "platform").let { it == null || it == "android" } }
+
+    /** A test build's link; a build with a patch is a patch, never a link. */
     private fun installLink(o: JSONObject): String? {
-        val build = o.optJSONObject("build") ?: return null
-        val platform = str(build, "platform")
-        return str(build, "link")?.takeIf { platform == null || platform == "android" }
+        val build = build(o) ?: return null
+        if (build.optJSONObject("patch") != null) return null
+        return str(build, "link")
+    }
+
+    fun patch(o: JSONObject): Patch? {
+        val p = build(o)?.optJSONObject("patch") ?: return null
+        val id = str(p, "id") ?: return null
+        val manifest = str(p, "manifest") ?: return null
+        val screens = ArrayList<String>()
+        p.optJSONArray("screens")?.let { a -> for (i in 0 until a.length()) (a.opt(i) as? String)?.takeIf { it.isNotEmpty() }?.let { screens.add(it) } }
+        return Patch(id, screens, manifest)
+    }
+
+    /** An http(s) URL with a host; plain http only when [allowHttp]. */
+    fun fetchable(url: String, allowHttp: Boolean): Boolean {
+        val u = try { URI(url) } catch (e: URISyntaxException) { return false }
+        val scheme = u.scheme?.lowercase(Locale.ROOT)
+        return !u.host.isNullOrEmpty() && (scheme == "https" || (allowHttp && scheme == "http"))
+    }
+
+    /** The bundles [json] (the patch's manifest, as fetched) lists, each one checked to belong to [patch]. */
+    fun patchBundles(json: String, patch: Patch, allowHttp: Boolean): List<PatchBundle> {
+        val o = try { JSONObject(json) } catch (e: org.json.JSONException) { throw PatchCheckFailed("manifest is not JSON") }
+        if (o.optInt("schemaVersion", 0) != 1) throw PatchCheckFailed("schemaVersion")
+        if (str(o, "patch") != patch.id) throw PatchCheckFailed("manifest is for another patch")
+        val arr = o.optJSONArray("bundles")
+        if (arr == null || arr.length() == 0) throw PatchCheckFailed("no bundles")
+        val out = ArrayList<PatchBundle>()
+        for (i in 0 until arr.length()) {
+            val b = arr.optJSONObject(i) ?: throw PatchCheckFailed("bundle $i")
+            val id = str(b, "id") ?: throw PatchCheckFailed("bundle $i has no id")
+            if (id !in patch.screens) throw PatchCheckFailed("$id is not a screen of the patch")
+            if (out.any { it.id == id }) throw PatchCheckFailed("$id twice")
+            val sha = str(b, "sha256")?.takeIf { HEX64.matches(it) } ?: throw PatchCheckFailed("$id: sha256")
+            val url = str(b, "url")?.takeIf { fetchable(it, allowHttp) } ?: throw PatchCheckFailed("$id: url")
+            if (b.optLong("bytes", 0L) > MAX_BUNDLE_BYTES) throw PatchCheckFailed("$id: too large")
+            out.add(PatchBundle(id, sha, url))
+        }
+        return out
+    }
+
+    fun sha256Hex(b: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    fun checkBundle(entry: PatchBundle, bytes: ByteArray) {
+        if (sha256Hex(bytes) != entry.sha256) throw PatchCheckFailed("${entry.id}: SHA-256 does not match")
     }
 
     fun parseMessage(o: JSONObject): Message? {
         val text = str(o, "text") ?: return null
         val at = o.optLong("at", 0L)
         if (at <= 0L) return null
-        return Message(str(o, "id") ?: "", str(o, "from") == "team", text, at, installLink(o))
+        return Message(str(o, "id") ?: "", str(o, "from") == "team", text, at, installLink(o), patch(o))
     }
 
     /** GET /threads: newest activity first. */

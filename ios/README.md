@@ -24,3 +24,31 @@ The microphone is asked for on the first tap; if it was refused, the sheet says 
 **Replies:** at launch, on each return to the foreground, and every 60 s for 10 minutes after a send, it asks `GET {server}/feedback/v1/{key}/replies?token=…&after=…` for anything new. A new reply shows once as a banner at the top of the app (the same pill as "Feedback sent", not a modal): "<App name> replied" and its first line; tap it to open that conversation (Back goes to the list). It hides itself after about 6 s; there is never more than one: several new replies say "N new replies" and open the list. Nothing is announced while the feedback sheet is open (it waits until the sheet closes), nor for a conversation that is on screen, which just shows the new bubble.
 
 **The chat ("Your feedback"):** a page sheet (medium and large) with every report this install sent, newest activity first (`GET …/threads?token=…`, at most 50): the marked screenshot as a thumbnail (`GET …/threads/{id}/screenshot?token=…`, kept in memory for the session) or a mic or note glyph, the note's first line (or "Voice note 0:08" / "Screenshot"), the last message, when, a blue dot when the makers wrote since the person last looked, and a green "Fixed" tag. Pull to refresh; it also refreshes each time it shows. With nothing sent yet it says "No feedback yet. Shake your phone to send some." with a "Send feedback" pill. A conversation shows the report as the person's own bubble on the right (screenshot, tap for the full one with zoom; the note; "Voice note 0:08" and its transcript in small print), then the messages: the makers' on the left under "<App name> team", with an "Install test build" pill when a message carries a build for iOS (or for no platform in particular), the person's own on the right. At the bottom a field (grows to about four lines, stays above the keyboard) and a Send pill: the reply shows at once as "Sending…" (`POST …/threads/{id}/messages` with `{token, text}`, at most 2000 characters) and is replaced by the server's message; if it fails the text goes back in the field with the reason under it (offline, "Too many messages. Try again in a minute.", the server's own error for a bad text). There is no outbox for replies. An open conversation refreshes every 10 s and counts as read. The sheet's nav bar has a chat-bubble button to the list once this install has sent feedback. Replies shown before this version (as alerts) are not counted as unread.
+
+**Fixes to try (Match JSX patches):** a reply can carry a fix instead of a test build: a few JavaScript bundles for some of the app's screens (TSX screens bundled to JS and rendered natively), which the app loads in place of its own. In the wire format the message's `build` has a `patch` (`{id: "mp_…", screens: [...], manifest: "https://…/manifest.json"}`, `platform: null` for any platform); a build with a patch is never shown as an install link. The SDK stays generic: it downloads the manifest and each bundle, checks every bundle itself (its SHA-256 must equal the manifest entry's `sha256`, its size the entry's `bytes`, and its id must be one of the patch's `screens`; otherwise "The fix could not be checked"), and hands the result to a handler the app registers. Loading the bundles is the app's job:
+
+- `AppDevFeedback.onPatch: (@MainActor (AppDevFeedbackPatch) -> Bool)?` loads a patch (`id`, `screens`, `bundles`: screen id → verified JS bytes, `manifest`: the manifest JSON as fetched) and returns true when the app took it. Main thread.
+- `AppDevFeedback.onPatchRevert: (@MainActor (String) -> Void)?` puts the app back on its own bundles for that patch id. Main thread.
+- `AppDevFeedback.activePatch: String?` (read-only) is the patch the person is trying, kept across launches. Only one at a time: trying another first calls `onPatchRevert` for the old one.
+
+In the conversation, a makers' bubble with a fix has a "Try the fix" pill (without an `onPatch` handler it just says "This fix comes with the next update"). Tap: "Getting the fix…" while it downloads and checks off the main thread, then `onPatch`. If the app took it, the bubble says "You're trying this fix" with a "Go back" pill (calls `onPatchRevert`), with "Does it work? Tell them below." under it, and the list tags that conversation "Trying a fix"; otherwise the bubble says "The fix could not be loaded" (or "could not be checked") and the pill comes back. The reply banner says "<App name> sent a fix".
+
+For an app with its own over-the-air bundle store: write the bundles to an override location, validate them with the app's own renderer, and reload the screen. Keep the override across launches the way the store keeps its own bundles; `activePatch` remembers which fix it is.
+
+```swift
+AppDevFeedback.onPatch = { patch in
+    let dir = BundleStore.overrideDirectory(patch: patch.id)       // e.g. Application Support/bundles/override/mp_…
+    for (screen, js) in patch.bundles {
+        guard (try? js.write(to: dir.appendingPathComponent("\(screen).js"), options: .atomic)) != nil,
+              MatchRenderer.smokeRender(js, screen: screen)          // the app's own check, as for any OTA bundle
+        else { BundleStore.removeOverride(patch: patch.id); return false }
+    }
+    BundleStore.useOverride(patch: patch.id, screens: patch.screens)
+    MatchRenderer.reload(screens: patch.screens)
+    return true
+}
+AppDevFeedback.onPatchRevert = { id in
+    BundleStore.removeOverride(patch: id)
+    MatchRenderer.reloadAll()
+}
+```

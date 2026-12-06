@@ -2,6 +2,8 @@
 // Shake to send feedback to AppDev: a screenshot you can mark up, a few words or a voice note, device details.
 // Replies from the developer show as a banner at the top of the app and live in a small chat, "Your feedback",
 // where people read them, answer back, and install a TestFlight build when a reply carries one.
+// A reply can also carry a fix to try now (a Match JSX patch: JS bundles for some screens). The SDK downloads it and
+// checks every bundle's SHA-256; the app loads it through AppDevFeedback.onPatch and drops it in onPatchRevert.
 //
 // Drop this one file into the app target (iOS 15+, UIKit; works in SwiftUI apps), then once at launch:
 //     AppDevFeedback.start(key: "fb_...")
@@ -11,8 +13,22 @@
 import UIKit
 import Network
 import AVFoundation
+import CryptoKit
 
 // MARK: - Public API
+
+/// A fix from the app's makers, downloaded and checked: every bundle's SHA-256 matched its manifest entry,
+/// and every bundle is for one of the patch's screens.
+public struct AppDevFeedbackPatch: Sendable {
+    /// "mp_…": what `onPatchRevert` gets back and `AppDevFeedback.activePatch` says.
+    public let id: String
+    /// The screens it fixes.
+    public let screens: [String]
+    /// Screen id → that screen's JavaScript bundle (verified).
+    public let bundles: [String: Data]
+    /// The manifest JSON as fetched (schemaVersion, note, each bundle's version, minSchema, sha256, bytes).
+    public let manifest: Data
+}
 
 @MainActor
 public enum AppDevFeedback {
@@ -63,6 +79,15 @@ public enum AppDevFeedback {
     /// Open "Your feedback": the reports sent from this install and the conversations about them, where people answer the makers.
     public static func showConversations() { openConversations(thread: nil) }
 
+    /// Load a fix from the makers in place of the app's own bundles; return true when the app took it.
+    /// Called on the main thread after "Try the fix", with bundles already downloaded and SHA-256 checked.
+    /// Without a handler, a reply with a fix says "This fix comes with the next update" and offers nothing to try.
+    public static var onPatch: (@MainActor (AppDevFeedbackPatch) -> Bool)?
+    /// Go back to the app's own bundles for this patch id ("Go back", or before another fix is tried). Main thread.
+    public static var onPatchRevert: (@MainActor (String) -> Void)?
+    /// The patch id the person is trying now, or nil. Kept across launches (the app keeps its own override too).
+    public static var activePatch: String? { UserDefaults.standard.string(forKey: activePatchKey) }
+
     // MARK: State
 
     static var key = ""
@@ -97,6 +122,13 @@ public enum AppDevFeedback {
     static weak var replyBannerView: UIView?
     static var bannerReplies: [Reply] = []
     static var bannerGeneration = 0
+
+    static let activePatchKey = "appdev.feedback.activePatch"
+    static let activePatchThreadKey = "appdev.feedback.activePatchThread"
+    static var patchInFlight = false
+
+    /// The conversation the active patch came from (for its "Trying a fix" tag).
+    static var activePatchThread: String? { UserDefaults.standard.string(forKey: activePatchThreadKey) }
 
     static let tokenKey = "appdev.feedback.token"
     static let lastSeenKey = "appdev.feedback.repliesAfter"
@@ -481,6 +513,78 @@ public enum AppDevFeedback {
         threadSeen = seen
     }
 
+    // MARK: Fixes to try (Match JSX patches)
+
+    enum PatchFailure: Error {
+        case check, load
+        var message: String { self == .check ? "The fix could not be checked" : "The fix could not be loaded" }
+    }
+
+    static func setActivePatch(_ id: String?, thread: String?) {
+        let d = UserDefaults.standard
+        d.set(id, forKey: activePatchKey)
+        d.set(id == nil ? nil : thread, forKey: activePatchThreadKey)
+    }
+
+    /// "Try the fix": download and check it off the main thread, then hand it to the app. Nil when the app took it,
+    /// else what to say under the pill. Only one fix at a time: the one being tried goes back first.
+    static func tryPatch(_ ref: PatchRef, thread: String) async -> String? {
+        guard onPatch != nil else { return "This fix comes with the next update" }
+        guard !patchInFlight else { return nil }
+        patchInFlight = true
+        defer { patchInFlight = false }
+        let result = await fetchPatch(ref, session: session, allowHTTP: server.scheme?.lowercased() == "http")
+        let patch: AppDevFeedbackPatch
+        switch result {
+        case .failure(let failure): return failure.message
+        case .success(let p): patch = p
+        }
+        guard let handler = onPatch else { return PatchFailure.load.message }
+        if let old = activePatch, old != patch.id {
+            setActivePatch(nil, thread: nil)
+            onPatchRevert?(old)
+        }
+        guard handler(patch) else { return PatchFailure.load.message }
+        setActivePatch(patch.id, thread: thread)
+        return nil
+    }
+
+    /// "Go back": the app returns to its own bundles.
+    static func revertPatch() {
+        guard let id = activePatch else { return }
+        setActivePatch(nil, thread: nil)
+        onPatchRevert?(id)
+    }
+
+    /// The manifest, then each bundle; every bundle must be for one of the patch's screens and match its SHA-256.
+    nonisolated static func fetchPatch(_ ref: PatchRef, session: URLSession, allowHTTP: Bool) async
+        -> Result<AppDevFeedbackPatch, PatchFailure> {
+        func url(_ s: String) -> URL? {
+            guard let u = URL(string: s), u.host != nil, let scheme = u.scheme?.lowercased(),
+                  scheme == "https" || (allowHTTP && scheme == "http") else { return nil }
+            return u
+        }
+        func get(_ u: URL) async -> Data? {
+            guard let result = try? await session.data(for: URLRequest(url: u, timeoutInterval: 30)),
+                  (result.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return result.0
+        }
+        guard !ref.screens.isEmpty, let manifestURL = url(ref.manifest) else { return .failure(.check) }
+        guard let manifestData = await get(manifestURL) else { return .failure(.load) }
+        guard let manifest = try? JSONDecoder().decode(PatchManifest.self, from: manifestData),
+              manifest.patch == nil || manifest.patch == ref.id, !manifest.bundles.isEmpty else { return .failure(.check) }
+        let screens = Set(ref.screens)
+        var bundles: [String: Data] = [:]
+        for entry in manifest.bundles {
+            guard screens.contains(entry.id), bundles[entry.id] == nil, let bundleURL = url(entry.url) else { return .failure(.check) }
+            guard let data = await get(bundleURL) else { return .failure(.load) }
+            let hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard hex == entry.sha256.lowercased(), entry.bytes == nil || entry.bytes == data.count else { return .failure(.check) }
+            bundles[entry.id] = data
+        }
+        return .success(AppDevFeedbackPatch(id: ref.id, screens: ref.screens, bundles: bundles, manifest: manifestData))
+    }
+
     // MARK: Capture and device details
 
     static func keyWindow() -> UIWindow? {
@@ -674,13 +778,27 @@ struct Device: Encodable {
 struct ReplyList: Decodable { var replies: [Reply] }
 
 struct Reply: Decodable {
-    struct Build: Decodable { var platform: String?; var version: String?; var build: String?; var link: String? }
+    /// A test build (link), or a fix to try (patch: never an install link). platform nil: any platform.
+    struct Build: Decodable { var platform: String?; var version: String?; var build: String?; var link: String?; var patch: PatchRef? }
     var id: String
     var feedback: String?
     var number: Int?
     var text: String
     var at: Double
     var build: Build?
+}
+
+/// A reply's fix: the screens it changes and where its manifest is.
+struct PatchRef: Decodable, Sendable { var id: String; var screens: [String]; var manifest: String }
+
+/// GET <manifest>: the bundles of a patch.
+struct PatchManifest: Decodable {
+    struct Entry: Decodable { var id: String; var version: String?; var minSchema: Int?; var sha256: String; var bytes: Int?; var url: String }
+    var schemaVersion: Int?
+    var patch: String?
+    var at: Double?
+    var note: String?
+    var bundles: [Entry]
 }
 
 /// GET …/threads: this install's reports, newest activity first, with what was said since.
@@ -774,7 +892,7 @@ extension AppDevFeedback {
         }
         bannerReplies = all
         let one = all.count == 1 ? all[0] : nil
-        let title = one == nil ? "\(all.count) new replies" : "\(appName) replied"
+        let title = one.map { $0.build?.patch == nil ? "\(appName) replied" : "\(appName) sent a fix" } ?? "\(all.count) new replies"
         let subtitle = one.map { oneLine($0.text) } ?? "From the makers of \(appName). Tap to read."
         let pill = UIControl()
         dressPill(pill, in: window, symbol: "bubble.left.fill", color: .systemBlue, title: title, subtitle: subtitle, lines: 1)
@@ -1496,7 +1614,7 @@ final class WhatsSentViewController: UITableViewController {
                          ("Screen", screen),
                          ("Text size, appearance", text),
                          ("Where you were", d.view)], nil),
-            ("Replies", [], "When the makers answer, or have a test build with a fix, a note shows at the top of \(app). Your feedback and their replies are in Your feedback, where you can answer."),
+            ("Replies", [], "When the makers answer, or have a test build or a fix to try, a note shows at the top of \(app). Your feedback and their replies are in Your feedback, where you can answer."),
         ]
         super.init(style: .insetGrouped)
         title = "What\u{2019}s Sent"
@@ -1799,7 +1917,7 @@ final class ThreadsViewController: UITableViewController {
     }
 }
 
-/// A row: the screenshot (or a mic or note glyph), the note's first line, the last message, when, unread, Fixed.
+/// A row: the screenshot (or a mic or note glyph), the note's first line, the last message, when, unread, Fixed, Trying a fix.
 final class ThreadCell: UITableViewCell {
     static let reuseID = "thread"
     private let thumb = UIImageView()
@@ -1808,6 +1926,8 @@ final class ThreadCell: UITableViewCell {
     private let dateLabel = UILabel()
     private let dot = UIView()
     private let fixedLabel = PaddedLabel()
+    private let tryingLabel = PaddedLabel()
+    private let tags = UIStackView()
     private var threadID: String?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -1834,10 +1954,19 @@ final class ThreadCell: UITableViewCell {
         fixedLabel.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.15)
         fixedLabel.layer.cornerRadius = 9
         fixedLabel.clipsToBounds = true
+        tryingLabel.text = "Trying a fix"
+        tryingLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        tryingLabel.textColor = .systemOrange
+        tryingLabel.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.15)
+        tryingLabel.layer.cornerRadius = 9
+        tryingLabel.clipsToBounds = true
+        tags.addArrangedSubview(fixedLabel)
+        tags.addArrangedSubview(tryingLabel)
+        tags.spacing = 6
         let top = UIStackView(arrangedSubviews: [titleLabel, dot, dateLabel])
         top.spacing = 6
         top.alignment = .center
-        let texts = UIStackView(arrangedSubviews: [top, previewLabel, fixedLabel])
+        let texts = UIStackView(arrangedSubviews: [top, previewLabel, tags])
         texts.axis = .vertical
         texts.alignment = .leading
         texts.spacing = 3
@@ -1870,8 +1999,11 @@ final class ThreadCell: UITableViewCell {
         dateLabel.text = AppDevFeedback.whenText(t.last ?? t.at)
         dot.isHidden = !unread
         fixedLabel.isHidden = t.status != "fixed"
+        let trying = AppDevFeedback.activePatch != nil && AppDevFeedback.activePatchThread == t.id
+        tryingLabel.isHidden = !trying
+        tags.isHidden = fixedLabel.isHidden && tryingLabel.isHidden
         accessibilityLabel = [unread ? "Unread" : nil, titleLabel.text, previewLabel.text, dateLabel.text,
-                              t.status == "fixed" ? "Fixed" : nil].compactMap { $0 }.joined(separator: ", ")
+                              t.status == "fixed" ? "Fixed" : nil, trying ? "Trying a fix" : nil].compactMap { $0 }.joined(separator: ", ")
         guard t.screenshot == true else {
             glyph(t.voiceSeconds != nil ? "mic.fill" : "text.bubble.fill")
             return
@@ -1924,6 +2056,8 @@ final class ConversationViewController: UIViewController, UITextViewDelegate {
     private var sendButton: UIButton?
     private var inputHeight: NSLayoutConstraint?
     private var lastScrollHeight: CGFloat = 0
+    private var patchBusy: String?                 // the message whose fix is being fetched
+    private var patchErrors: [String: String] = [:]   // message id → why its fix didn't load
     static let maxLength = 2000
 
     init(threadID: String) {
@@ -2070,7 +2204,10 @@ final class ConversationViewController: UIViewController, UITextViewDelegate {
     // MARK: Bubbles
 
     private func render(scrollToEnd: Bool) {
-        let key = [thread?.id ?? "", thread?.replies.map(\.id).joined(separator: ",") ?? "", pending ?? "", loadError ?? ""]
+        let patchKey = [AppDevFeedback.activePatch ?? "", AppDevFeedback.onPatch == nil ? "-" : "+", patchBusy ?? "",
+                        patchErrors.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")]
+            .joined(separator: ";")
+        let key = [thread?.id ?? "", thread?.replies.map(\.id).joined(separator: ",") ?? "", pending ?? "", loadError ?? "", patchKey]
             .joined(separator: "|")
         guard key != rendered else { return }
         rendered = key
@@ -2082,7 +2219,11 @@ final class ConversationViewController: UIViewController, UITextViewDelegate {
             for m in t.replies {
                 if m.from == "team" {
                     let name = caption("\(AppDevFeedback.appName) team \u{00B7} \(AppDevFeedback.whenText(m.at))", align: .natural)
-                    stack.addArrangedSubview(row(column([name, teamBubble(m)], alignment: .leading), mine: false))
+                    var views = [name, teamBubble(m)]
+                    if let patch = m.build?.patch, patch.id == AppDevFeedback.activePatch, AppDevFeedback.onPatch != nil {
+                        views.append(caption("Does it work? Tell them below.", align: .natural))   // the reply box is right there
+                    }
+                    stack.addArrangedSubview(row(column(views, alignment: .leading), mine: false))
                 } else {
                     stack.addArrangedSubview(row(textBubble(m.text), mine: true))
                 }
@@ -2227,18 +2368,77 @@ final class ConversationViewController: UIViewController, UITextViewDelegate {
         return bubble(c, mine: true)
     }
 
-    /// A makers' message; "Install test build" when it carries a build for iOS (or for any platform).
+    /// A makers' message; "Install test build" when it carries a build for iOS (or for any platform),
+    /// "Try the fix" when it carries a patch instead.
     private func teamBubble(_ m: ThreadMessage) -> UIView {
         var parts: [UIView] = [text(m.text, mine: false)]
-        if let build = m.build, build.platform == nil || build.platform == "ios",
-           let link = build.link, let url = URL(string: link) {
-            parts.append(AppDevFeedback.pillButton("Install test build", symbol: "arrow.down.circle", prominent: true, height: 40) {
-                UIApplication.shared.open(url)
-            })
+        if let build = m.build, build.platform == nil || build.platform == "ios" {
+            if let patch = build.patch {
+                parts += patchViews(patch, messageID: m.id)
+            } else if let link = build.link, !link.isEmpty, let url = URL(string: link) {
+                parts.append(AppDevFeedback.pillButton("Install test build", symbol: "arrow.down.circle", prominent: true, height: 40) {
+                    UIApplication.shared.open(url)
+                })
+            }
         }
         let c = column(parts, alignment: .leading)
         c.spacing = 10
         return bubble(c, mine: false)
+    }
+
+    /// A fix in a makers' bubble: "Try the fix", "Getting the fix…", or "You're trying this fix" with "Go back".
+    private func patchViews(_ patch: PatchRef, messageID: String) -> [UIView] {
+        guard AppDevFeedback.onPatch != nil else {
+            let line = text("This fix comes with the next update", mine: false, style: .footnote)
+            line.textColor = .secondaryLabel
+            return [line]
+        }
+        if AppDevFeedback.activePatch == patch.id {
+            let trying = text("You\u{2019}re trying this fix", mine: false, style: .footnote)
+            trying.font = .systemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize, weight: .semibold)
+            trying.textColor = .systemGreen
+            let back = AppDevFeedback.pillButton("Go back", symbol: "arrow.uturn.backward", height: 40) { [weak self] in
+                self?.goBackTapped()
+            }
+            return [trying, back]
+        }
+        let busy = patchBusy == messageID
+        let button = AppDevFeedback.pillButton(busy ? "Getting the fix\u{2026}" : "Try the fix", symbol: busy ? nil : "wand.and.stars",
+                                               prominent: true, height: 40) { [weak self] in
+            self?.tryTapped(patch, messageID: messageID)
+        }
+        if busy {
+            button.configuration?.showsActivityIndicator = true
+            button.isUserInteractionEnabled = false
+        }
+        var views: [UIView] = [button]
+        if let error = patchErrors[messageID] {
+            let line = text(error, mine: false, style: .footnote)
+            line.textColor = .systemRed
+            views.append(line)
+        }
+        return views
+    }
+
+    private func tryTapped(_ patch: PatchRef, messageID: String) {
+        guard patchBusy == nil, !AppDevFeedback.patchInFlight else { return }
+        patchBusy = messageID
+        patchErrors[messageID] = nil
+        render(scrollToEnd: false)
+        let id = threadID
+        Task { [weak self] in
+            let error = await AppDevFeedback.tryPatch(patch, thread: id)
+            guard let self else { return }
+            self.patchBusy = nil
+            self.patchErrors[messageID] = error
+            self.render(scrollToEnd: false)
+            if error == nil { UIAccessibility.post(notification: .announcement, argument: "You\u{2019}re trying this fix") }
+        }
+    }
+
+    private func goBackTapped() {
+        AppDevFeedback.revertPatch()
+        render(scrollToEnd: false)
     }
 
     @objc private func screenshotTapped() {
