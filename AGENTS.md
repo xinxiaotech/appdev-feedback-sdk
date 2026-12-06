@@ -59,6 +59,7 @@ API (all on the main actor):
 | --- | --- |
 | `AppDevFeedback.start(key:server:)` | Starts shake detection, sends any reports waiting in the outbox, and checks for replies. Call once. |
 | `AppDevFeedback.show()` | Opens the feedback sheet now (for a "Send feedback" button). Takes the screenshot of the current screen first. |
+| `AppDevFeedback.showConversations()` | Opens "Your feedback": the person's past reports as conversations with the makers' replies, where they can answer. Good for a "My feedback" row in settings. |
 | `AppDevFeedback.shakeEnabled` | `Bool`, default `true`. Set `false` to open the sheet only from your own button. |
 | `AppDevFeedback.voiceEnabled` | `Bool`, default `true`. Set `false` to hide the voice note button. |
 | `AppDevFeedback.askContact` | `Bool`, default `false`. `true` adds an optional "email or name" field. |
@@ -95,6 +96,7 @@ API (object `app.appdev.feedback.AppDevFeedback`):
 | `start(application: Application, key: String, server: String)` | Shake detection, outbox, replies. Call once. |
 | `start(activity: Activity, key: String, server: String)` | The same, from an activity. |
 | `show(activity: Activity)` | Opens the feedback screen now (for a menu item or button). |
+| `showConversations(activity: Activity)` | Opens "Your feedback": past reports as conversations, where the person reads replies and answers. |
 | `shakeEnabled` | `Boolean`, default `true`. |
 | `voiceEnabled` | `Boolean`, default `true`. |
 | `askContact` | `Boolean`, default `false`. |
@@ -133,8 +135,23 @@ and retry on the next launch.
 
 Replies: `GET https://appdev.agent4.xyz/feedback/v1/<key>/replies?token=<install token>&after=<ms>` →
 `{"replies": [{"id", "feedback", "number", "text", "at", "build": null | {"platform", "version", "build", "link"}}]}`
-(replies to that install's own reports, newer than `after`). The SDKs show each new reply once, with an "Install
-test build" button when it carries a link.
+(replies to that install's own reports, newer than `after`). The SDKs announce a new reply with a small banner;
+tapping it opens the conversation.
+
+### The in-app chat
+
+Every report is a conversation. The SDKs show them in "Your feedback" (`showConversations`, the banner, or the chat
+button in the feedback sheet) and let the person answer:
+
+- `GET /feedback/v1/<key>/threads?token=<token>` → `{"threads": [{"id", "number", "at", "text", "marked",
+  "screenshot": bool, "voiceSeconds", "transcript", "status", "last", "messages": [{"id", "from": "team" | "you",
+  "text", "at", "build"}]}]}`, latest activity first (50 at most). Only that install's own reports.
+- `GET /feedback/v1/<key>/threads/<id>/screenshot?token=<token>` → the marked screenshot.
+- `POST /feedback/v1/<key>/threads/<id>/messages` with `{"token", "text"}` (1–2000 characters) → `201 {"message"}`.
+  30 messages per address per 10 minutes.
+
+The person's answers reach the maker on the Feedback panel and the API (`followUps` on each report) and, for a key
+connected to an AppDev app, its agent.
 
 No name, account, advertising id or location is collected. The SDKs show a "What's sent" list in the sheet.
 
@@ -146,7 +163,7 @@ For a standalone key, the maker can create a **secret API key** on the Feedback 
 
 | Call | |
 | --- | --- |
-| `GET /feedback/v1/<key>/items?status=new&after=<number>` | Reports, newest first (≤ 100): `number`, `at`, `status`, `text`, `transcript` (the voice note written out, or null), `voiceSeconds`, `device`, `triage`, `replies`, `screenshot` and `voice` (URLs, same auth). |
+| `GET /feedback/v1/<key>/items?status=new&after=<number>` | Reports, newest first (≤ 100): `number`, `at`, `status`, `text`, `transcript` (the voice note written out, or null), `voiceSeconds`, `device`, `triage`, `replies` (yours), `followUps` (their answers in the app's chat), `screenshot` and `voice` (URLs, same auth). |
 | `GET /feedback/v1/<key>/items/<number>` | One report. |
 | `GET /feedback/v1/<key>/items/<number>/screenshot` | The marked screenshot (JPEG/PNG). |
 | `GET /feedback/v1/<key>/items/<number>/voice` | The voice note (`audio/mp4`). |

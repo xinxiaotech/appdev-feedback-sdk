@@ -1,6 +1,7 @@
 // AppDevFeedback.swift
 // Shake to send feedback to AppDev: a screenshot you can mark up, a few words or a voice note, device details.
-// Replies from the developer come back as an alert (with a TestFlight build to install when there is one).
+// Replies from the developer show as a banner at the top of the app and live in a small chat, "Your feedback",
+// where people read them, answer back, and install a TestFlight build when a reply carries one.
 //
 // Drop this one file into the app target (iOS 15+, UIKit; works in SwiftUI apps), then once at launch:
 //     AppDevFeedback.start(key: "fb_...")
@@ -30,6 +31,7 @@ public enum AppDevFeedback {
         started = true
         startedAt = Date()
         startNetworkMonitor()
+        _ = chatSince
         let center = NotificationCenter.default
         _ = center.addObserver(forName: .appDevFeedbackShake, object: nil, queue: .main) { _ in
             Task { @MainActor in if AppDevFeedback.shakeEnabled { AppDevFeedback.show() } }
@@ -43,7 +45,7 @@ public enum AppDevFeedback {
 
     /// Open the feedback sheet now (a button, a launch argument). Does nothing if it is already open.
     public static func show() {
-        guard started, !presenting, let window = keyWindow(),
+        guard started, !presenting, conversationsNav?.presentingViewController == nil, let window = keyWindow(),
               let top = presenter(from: window.rootViewController) else { return }
         let shot = screenshot(of: window)           // before presenting anything
         let device = deviceInfo(window: window, view: viewName(top))
@@ -57,6 +59,9 @@ public enum AppDevFeedback {
         nav.isModalInPresentation = true
         top.present(nav, animated: true)
     }
+
+    /// Open "Your feedback": the reports sent from this install and the conversations about them, where people answer the makers.
+    public static func showConversations() { openConversations(thread: nil) }
 
     // MARK: State
 
@@ -75,8 +80,23 @@ public enum AppDevFeedback {
     static var pollTask: Task<Void, Never>?
     static var pendingReplies: [Reply] = []
     static var shownReplyIDs = Set<String>()
-    static var showingReply = false
     static var replyRetryScheduled = false
+
+    // The chat: this install's conversations, their screenshots, the one reply banner.
+    static var threads: [FeedbackThread] = []
+    static var threadsLoading: Task<String?, Never>?
+    static var thumbs: [String: UIImage] = [:]
+    static let fullShots: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 4
+        return c
+    }()
+    static var shotLoads: [String: Task<UIImage?, Never>] = [:]
+    static var noShot = Set<String>()
+    static weak var conversationsNav: UINavigationController?
+    static weak var replyBannerView: UIView?
+    static var bannerReplies: [Reply] = []
+    static var bannerGeneration = 0
 
     static let tokenKey = "appdev.feedback.token"
     static let lastSeenKey = "appdev.feedback.repliesAfter"
@@ -107,6 +127,21 @@ public enum AppDevFeedback {
     static var sentFeedback: [String: Double] {
         get { (UserDefaults.standard.dictionary(forKey: sentKey) as? [String: Double]) ?? [:] }
         set { UserDefaults.standard.set(newValue, forKey: sentKey) }
+    }
+
+    /// Per conversation, the time of the newest makers' message the person has seen there.
+    static let threadSeenKey = "appdev.feedback.threadSeen"
+    static var threadSeen: [String: Double] {
+        get { (UserDefaults.standard.dictionary(forKey: threadSeenKey) as? [String: Double]) ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: threadSeenKey) }
+    }
+
+    /// Replies from before the chat existed were shown as alerts then: they don't count as unread.
+    static let chatSinceKey = "appdev.feedback.chatSince"
+    static var chatSince: Double {
+        let d = UserDefaults.standard
+        if d.object(forKey: chatSinceKey) == nil { d.set(Double(lastSeen), forKey: chatSinceKey) }
+        return d.double(forKey: chatSinceKey)
     }
 
     static func nowMs() -> Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
@@ -245,6 +280,7 @@ public enum AppDevFeedback {
             let queued = Set(pendingReplies.map(\.id))
             let fresh = list.replies
                 .filter { Int64($0.at) > seen && !shownReplyIDs.contains($0.id) && !queued.contains($0.id) }
+                .filter { $0.at > (threadSeen[$0.feedback ?? ""] ?? 0) }   // already read in the chat
                 .sorted { $0.at < $1.at }
             pendingReplies += fresh
             presentNextReply()
@@ -264,10 +300,10 @@ public enum AppDevFeedback {
         }
     }
 
+    /// New replies: a banner at the top (one at a time), or nothing when the chat already shows them.
     static func presentNextReply() {
-        guard !showingReply, !presenting, let reply = pendingReplies.first else { return }
-        guard UIApplication.shared.applicationState == .active, let window = keyWindow(),
-              let top = presenter(from: window.rootViewController), !top.isBeingPresented, !top.isBeingDismissed else {
+        guard !presenting, !pendingReplies.isEmpty else { return }
+        guard UIApplication.shared.applicationState == .active, keyWindow() != nil else {
             if !replyRetryScheduled {   // no window yet (launch) or a transition: try again shortly
                 replyRetryScheduled = true
                 Task {
@@ -278,14 +314,171 @@ public enum AppDevFeedback {
             }
             return
         }
-        pendingReplies.removeFirst()
-        shownReplyIDs.insert(reply.id)
-        lastSeen = max(lastSeen, Int64(reply.at))
-        showingReply = true
-        top.present(replyAlert(reply) {
-            AppDevFeedback.showingReply = false
-            AppDevFeedback.presentNextReply()
-        }, animated: true)
+        let replies = pendingReplies
+        pendingReplies = []
+        for reply in replies {
+            shownReplyIDs.insert(reply.id)
+            lastSeen = max(lastSeen, Int64(reply.at))
+        }
+        if let nav = conversationsNav, nav.presentingViewController != nil {
+            // the chat is open: the list gets its dots, the open conversation its bubbles
+            (nav.viewControllers.first as? ThreadsViewController)?.refresh()
+            guard let open = nav.topViewController as? ConversationViewController else { return }
+            open.refreshNow()
+            let elsewhere = replies.filter { $0.feedback != open.threadID }
+            if !elsewhere.isEmpty { showReplyBanner(elsewhere) }
+            return
+        }
+        showReplyBanner(replies)
+    }
+
+    // MARK: Chat
+
+    /// The list, and on top of it one conversation when `thread` is given (so Back goes to the list).
+    static func openConversations(thread id: String?) {
+        guard started else { return }
+        if let nav = conversationsNav, nav.presentingViewController != nil, !nav.isBeingDismissed {
+            guard let id else { nav.popToRootViewController(animated: true); return }
+            if (nav.topViewController as? ConversationViewController)?.threadID == id { return }
+            nav.popToRootViewController(animated: false)
+            nav.pushViewController(ConversationViewController(threadID: id), animated: true)
+            return
+        }
+        guard let window = keyWindow(), let top = presenter(from: window.rootViewController) else { return }
+        let list = ThreadsViewController()
+        let nav = UINavigationController(rootViewController: list)
+        if let id { nav.viewControllers = [list, ConversationViewController(threadID: id)] }
+        nav.modalPresentationStyle = .pageSheet
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.selectedDetentIdentifier = id == nil ? .medium : .large
+            sheet.prefersGrabberVisible = true
+        }
+        conversationsNav = nav
+        top.present(nav, animated: true)
+    }
+
+    static func threadsURL(_ parts: String...) -> URL? {
+        var url = feedbackURL.appendingPathComponent("threads")
+        for p in parts { url.appendPathComponent(p) }
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "token", value: token)]
+        return comps?.url
+    }
+
+    /// Fetch this install's conversations into `threads`. Nil when it worked, else what to tell the person.
+    @discardableResult
+    static func loadThreads() async -> String? {
+        if let running = threadsLoading { return await running.value }
+        let task = Task { await fetchThreads() }
+        threadsLoading = task
+        let error = await task.value
+        threadsLoading = nil
+        return error
+    }
+
+    static func fetchThreads() async -> String? {
+        guard started, let url = threadsURL() else { return "Feedback isn\u{2019}t set up in this app." }
+        do {
+            let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 30))
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 429 { return "Too many tries. Try again in a minute." }
+            guard code == 200, let list = try? JSONDecoder().decode(ThreadList.self, from: data) else {
+                return "Couldn\u{2019}t load your feedback. Try again later."
+            }
+            threads = list.threads
+            return nil
+        } catch {
+            return "You seem to be offline. Pull down to try again."
+        }
+    }
+
+    /// The marked screenshot of a report (kept in memory, a few at a time), or nil when there is none.
+    static func screenshot(thread id: String) async -> UIImage? {
+        if let image = fullShots.object(forKey: id as NSString) { return image }
+        if noShot.contains(id) { return nil }
+        if let running = shotLoads[id] { return await running.value }
+        let task = Task { await fetchScreenshot(id) }
+        shotLoads[id] = task
+        let image = await task.value
+        shotLoads[id] = nil
+        return image
+    }
+
+    /// A small copy for rows and bubbles (kept for the whole session).
+    static func thumbnail(thread id: String) async -> UIImage? {
+        if let thumb = thumbs[id] { return thumb }
+        guard let full = await screenshot(thread: id) else { return nil }
+        return thumbs[id] ?? full
+    }
+
+    static func fetchScreenshot(_ id: String) async -> UIImage? {
+        guard let url = threadsURL(id, "screenshot"),
+              let result = try? await session.data(for: URLRequest(url: url, timeoutInterval: 30)) else { return nil }
+        let code = (result.1 as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 404 { noShot.insert(id); return nil }
+        guard code == 200, let image = UIImage(data: result.0) else { return nil }
+        fullShots.setObject(image, forKey: id as NSString)
+        let px = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let f = min(1, 360 / max(px.width, px.height, 1))
+        thumbs[id] = image.preparingThumbnail(of: CGSize(width: (px.width * f).rounded(), height: (px.height * f).rounded())) ?? image
+        return image
+    }
+
+    struct ChatError: Error { var message: String }
+
+    /// Answer the makers in a conversation. No outbox: a failed reply stays in the text field.
+    static func postMessage(thread id: String, text: String) async -> Result<ThreadMessage, ChatError> {
+        var req = URLRequest(url: feedbackURL.appendingPathComponent("threads").appendingPathComponent(id).appendingPathComponent("messages"),
+                             timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(["token": token, "text": text])
+        do {
+            let (data, response) = try await session.data(for: req)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code), let created = try? JSONDecoder().decode(MessageCreated.self, from: data) {
+                merge(created.message, into: id)
+                return .success(created.message)
+            }
+            switch code {
+            case 429: return .failure(ChatError(message: "Too many messages. Try again in a minute."))
+            case 404: return .failure(ChatError(message: "This conversation is no longer there."))
+            case 400: return .failure(ChatError(message: (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
+                                                ?? "That message can\u{2019}t be sent."))
+            default: return .failure(ChatError(message: "Couldn\u{2019}t send. Try again."))
+            }
+        } catch {
+            return .failure(ChatError(message: "Couldn\u{2019}t send: you seem to be offline."))
+        }
+    }
+
+    static func merge(_ message: ThreadMessage, into id: String) {
+        guard let i = threads.firstIndex(where: { $0.id == id }),
+              !threads[i].replies.contains(where: { $0.id == message.id }) else { return }
+        threads[i].messages = threads[i].replies + [message]
+        threads[i].last = max(threads[i].last ?? 0, message.at)
+    }
+
+    static func lastTeamAt(_ t: FeedbackThread) -> Double {
+        t.replies.filter { $0.from == "team" }.map(\.at).max() ?? 0
+    }
+
+    static func isUnread(_ t: FeedbackThread) -> Bool {
+        lastTeamAt(t) > max(threadSeen[t.id] ?? 0, chatSince)
+    }
+
+    /// The conversation is on screen: its replies are read, and never announced again.
+    static func markSeen(_ t: FeedbackThread) {
+        let team = lastTeamAt(t)
+        guard team > 0 else { return }
+        for m in t.replies where m.from == "team" { shownReplyIDs.insert(m.id) }
+        pendingReplies.removeAll { $0.feedback == t.id && $0.at <= team }
+        var seen = threadSeen
+        guard team > (seen[t.id] ?? 0) else { return }
+        seen[t.id] = team
+        if seen.count > 100, let oldest = seen.min(by: { $0.value < $1.value }) { seen[oldest.key] = nil }
+        threadSeen = seen
     }
 
     // MARK: Capture and device details
@@ -418,7 +611,7 @@ extension UIWindow {
     }
 }
 
-// MARK: - Wire format (POST /feedback/v1/{key}, GET /feedback/v1/{key}/replies)
+// MARK: - Wire format (POST /feedback/v1/{key}, GET /feedback/v1/{key}/replies, …/threads, …/threads/{id}/messages)
 
 struct Report: Encodable {
     var token: String
@@ -490,40 +683,47 @@ struct Reply: Decodable {
     var build: Build?
 }
 
+/// GET …/threads: this install's reports, newest activity first, with what was said since.
+struct ThreadList: Decodable { var threads: [FeedbackThread] }
+
+struct FeedbackThread: Decodable {
+    var id: String
+    var number: Int?
+    var at: Double
+    var text: String?
+    var marked: Bool?
+    var screenshot: Bool?
+    var voiceSeconds: Double?
+    var transcript: String?
+    var status: String?
+    var last: Double?
+    var messages: [ThreadMessage]?
+
+    /// What came after the report, oldest first.
+    var replies: [ThreadMessage] { messages ?? [] }
+}
+
+struct ThreadMessage: Decodable {
+    var id: String
+    var from: String            // "team" (the makers) or "you"
+    var text: String
+    var at: Double
+    var build: Reply.Build?
+}
+
+struct MessageCreated: Decodable { var message: ThreadMessage }
+
 struct ErrorBody: Decodable { var error: String }
 struct Created: Decodable { var id: String; var number: Int? }
 struct MadeAt: Decodable { var at: Int64 }
 
-// MARK: - UI (compose sheet, "What's sent", markup canvas, sent banner, reply alert). Look and copy live here only.
+// MARK: - UI (compose sheet, "What's sent", markup canvas, banners, the chat). Look and copy live here only.
 
 extension AppDevFeedback {
     /// The app's name as people see it.
     static var appName: String {
         let info = Bundle.main.infoDictionary ?? [:]
         return (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? "this app"
-    }
-
-    static func replyAlert(_ reply: Reply, done: @escaping @MainActor () -> Void) -> UIAlertController {
-        var from = "To your feedback"
-        if let id = reply.feedback, let at = sentFeedback[id] {
-            from += " from " + dayText(Date(timeIntervalSince1970: at / 1000))
-        } else if let n = reply.number {
-            from += " #\(n)"
-        }
-        let alert = UIAlertController(title: "The makers of \(appName) replied",
-                                      message: "\(from)\n\n\(reply.text)", preferredStyle: .alert)
-        if let link = reply.build?.link, let url = URL(string: link) {
-            let install = UIAlertAction(title: "Install the Test Build", style: .default) { _ in
-                UIApplication.shared.open(url)
-                done()
-            }
-            alert.addAction(install)
-            alert.addAction(UIAlertAction(title: "Later", style: .cancel) { _ in done() })
-            alert.preferredAction = install
-        } else {
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in done() })
-        }
-        return alert
     }
 
     /// A length as m:ss ("0:12", "2:00").
@@ -559,13 +759,61 @@ extension AppDevFeedback {
             }
         }()
         let pill = UIView()
+        pill.isUserInteractionEnabled = false
+        dressPill(pill, in: window, symbol: symbol, color: color, title: title, subtitle: subtitle, lines: 2)
+        slideIn(pill) { slideOut(pill, delay: 2.5) }
+    }
+
+    /// "<App> replied" with the first line, or "N new replies": one at a time, tap to read, gone after 6 s.
+    static func showReplyBanner(_ replies: [Reply]) {
+        guard let window = keyWindow(), !replies.isEmpty else { return }
+        var all = replies
+        if let old = replyBannerView {   // never two: the new one says how many there are now
+            all = bannerReplies + replies
+            old.removeFromSuperview()
+        }
+        bannerReplies = all
+        let one = all.count == 1 ? all[0] : nil
+        let title = one == nil ? "\(all.count) new replies" : "\(appName) replied"
+        let subtitle = one.map { oneLine($0.text) } ?? "From the makers of \(appName). Tap to read."
+        let pill = UIControl()
+        dressPill(pill, in: window, symbol: "bubble.left.fill", color: .systemBlue, title: title, subtitle: subtitle, lines: 1)
+        pill.accessibilityTraits = .button
+        pill.accessibilityHint = "Opens the conversation"
+        let thread = one?.feedback
+        pill.addAction(UIAction { [weak pill] _ in
+            if let pill { AppDevFeedback.hideReplyBanner(pill) }
+            AppDevFeedback.openConversations(thread: thread)
+        }, for: .touchUpInside)
+        replyBannerView = pill
+        bannerGeneration += 1
+        let generation = bannerGeneration
+        slideIn(pill, from: all.count == replies.count ? -24 : 0) {}
+        Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard generation == AppDevFeedback.bannerGeneration, let shown = AppDevFeedback.replyBannerView else { return }
+            AppDevFeedback.hideReplyBanner(shown)
+        }
+    }
+
+    static func hideReplyBanner(_ pill: UIView) {
+        if replyBannerView === pill {
+            replyBannerView = nil
+            bannerReplies = []
+        }
+        pill.isUserInteractionEnabled = false
+        slideOut(pill, delay: 0)
+    }
+
+    /// The banners' look: a rounded card under the status bar with an icon and two lines.
+    static func dressPill(_ pill: UIView, in window: UIWindow, symbol: String, color: UIColor,
+                          title: String, subtitle: String, lines: Int) {
         pill.backgroundColor = .secondarySystemGroupedBackground
         pill.layer.cornerRadius = 30
         pill.layer.shadowColor = UIColor.black.cgColor
         pill.layer.shadowOpacity = 0.16
         pill.layer.shadowRadius = 16
         pill.layer.shadowOffset = CGSize(width: 0, height: 6)
-        pill.isUserInteractionEnabled = false
         pill.isAccessibilityElement = true
         pill.accessibilityLabel = "\(title). \(subtitle)"
         let icon = UIImageView(image: UIImage(systemName: symbol,
@@ -580,13 +828,14 @@ extension AppDevFeedback {
         subtitleLabel.text = subtitle
         subtitleLabel.font = .systemFont(ofSize: 13)
         subtitleLabel.textColor = .secondaryLabel
-        subtitleLabel.numberOfLines = 2
+        subtitleLabel.numberOfLines = lines
         let texts = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
         texts.axis = .vertical
         texts.spacing = 1
         let row = UIStackView(arrangedSubviews: [icon, texts])
         row.spacing = 12
         row.alignment = .center
+        row.isUserInteractionEnabled = false   // a tappable pill gets the touches itself
         pill.addSubview(row)
         window.addSubview(pill)
         pill.translatesAutoresizingMaskIntoConstraints = false
@@ -602,18 +851,80 @@ extension AppDevFeedback {
             pill.widthAnchor.constraint(lessThanOrEqualTo: window.widthAnchor, constant: -32),
         ])
         window.layoutIfNeeded()
-        pill.transform = CGAffineTransform(translationX: 0, y: -24)
+    }
+
+    static func slideIn(_ pill: UIView, from offset: CGFloat = -24, then: @escaping @MainActor () -> Void) {
+        pill.transform = CGAffineTransform(translationX: 0, y: offset)
         pill.alpha = 0
         UIAccessibility.post(notification: .announcement, argument: pill.accessibilityLabel)
         UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0, options: [], animations: {
             pill.alpha = 1
             pill.transform = .identity
-        }) { _ in
-            UIView.animate(withDuration: 0.3, delay: 2.5, options: [], animations: {
-                pill.alpha = 0
-                pill.transform = CGAffineTransform(translationX: 0, y: -24)
-            }) { _ in pill.removeFromSuperview() }
+        }) { _ in then() }
+    }
+
+    static func slideOut(_ pill: UIView, delay: TimeInterval) {
+        UIView.animate(withDuration: 0.3, delay: delay, options: [.beginFromCurrentState], animations: {
+            pill.alpha = 0
+            pill.transform = CGAffineTransform(translationX: 0, y: -24)
+        }) { _ in pill.removeFromSuperview() }
+    }
+
+    /// A pill button like the sheet's (secondary fill, or the tint colour when `prominent`).
+    static func pillButton(_ title: String?, symbol: String?, prominent: Bool = false, height: CGFloat = 44,
+                           action: @escaping @MainActor () -> Void) -> UIButton {
+        var config = UIButton.Configuration.filled()
+        if !prominent {
+            config.baseBackgroundColor = .secondarySystemGroupedBackground
+            config.baseForegroundColor = .label
         }
+        config.cornerStyle = .capsule
+        config.title = title
+        if let symbol {
+            config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        }
+        config.imagePadding = 6
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18)
+        let button = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        button.heightAnchor.constraint(equalToConstant: height).isActive = true
+        return button
+    }
+
+    /// The nav bar look of the sheet: no line, the grouped background.
+    static func styleBar(_ item: UINavigationItem) {
+        let bar = UINavigationBarAppearance()
+        bar.configureWithTransparentBackground()
+        bar.backgroundColor = .systemGroupedBackground
+        bar.titleTextAttributes = [.font: UIFont.systemFont(ofSize: 17, weight: .semibold)]
+        item.standardAppearance = bar
+        item.scrollEdgeAppearance = bar
+    }
+
+    /// A report's name in the list: the first line of the note, else what it was.
+    static func threadTitle(_ t: FeedbackThread) -> String {
+        let line = (t.text ?? "").split(whereSeparator: \.isNewline).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        if !line.isEmpty { return line }
+        if let s = t.voiceSeconds { return "Voice note \(clock(s))" }
+        return "Screenshot"
+    }
+
+    static func threadPreview(_ t: FeedbackThread) -> String {
+        guard let m = t.replies.last else { return "No reply yet" }
+        return (m.from == "team" ? "\(appName) team: " : "You: ") + oneLine(m.text)
+    }
+
+    static func oneLine(_ s: String) -> String {
+        s.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+    }
+
+    /// A time today, else "Yesterday", a weekday, a date.
+    static func whenText(_ ms: Double) -> String {
+        let date = Date(timeIntervalSince1970: ms / 1000)
+        if Calendar.current.isDateInToday(date) {
+            return DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
+        }
+        let day = dayText(date)
+        return day.prefix(1).uppercased() + day.dropFirst()
     }
 }
 
@@ -667,7 +978,14 @@ final class FeedbackViewController: UIViewController, UITextViewDelegate {
         title = "Send Feedback"
         view.backgroundColor = .systemGroupedBackground
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Cancel", style: .plain, target: self, action: #selector(cancelTapped))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Send", style: .done, target: self, action: #selector(sendTapped))
+        var right = [UIBarButtonItem(title: "Send", style: .done, target: self, action: #selector(sendTapped))]
+        if !AppDevFeedback.sentFeedback.isEmpty || !AppDevFeedback.threads.isEmpty {   // sent before: the chat is a tap away
+            let chat = UIBarButtonItem(image: UIImage(systemName: "bubble.left.and.bubble.right"), style: .plain,
+                                       target: self, action: #selector(conversationsTapped))
+            chat.accessibilityLabel = "Your feedback"
+            right.append(chat)
+        }
+        navigationItem.rightBarButtonItems = right   // Send first: it is rightBarButtonItem
         navigationItem.backButtonTitle = "Back"
         let bar = UINavigationBarAppearance()
         bar.configureWithTransparentBackground()
@@ -879,6 +1197,11 @@ final class FeedbackViewController: UIViewController, UITextViewDelegate {
         if isBeingDismissed || navigationController?.isBeingDismissed == true || navigationController?.presentingViewController == nil {
             discardVoice()
         }
+    }
+
+    @objc func conversationsTapped() {
+        view.endEditing(true)
+        AppDevFeedback.openConversations(thread: nil)
     }
 
     @objc func undoTapped() { canvas.undo() }
@@ -1173,7 +1496,7 @@ final class WhatsSentViewController: UITableViewController {
                          ("Screen", screen),
                          ("Text size, appearance", text),
                          ("Where you were", d.view)], nil),
-            ("Replies", [], "When the makers answer, or have a test build with a fix, it shows here in \(app) the next time you open it."),
+            ("Replies", [], "When the makers answer, or have a test build with a fix, a note shows at the top of \(app). Your feedback and their replies are in Your feedback, where you can answer."),
         ]
         super.init(style: .insetGrouped)
         title = "What\u{2019}s Sent"
@@ -1360,5 +1683,703 @@ final class MarkupCanvas: UIView {
             ctx.cgContext.scaleBy(x: size.width / image.size.width, y: size.height / image.size.height)
             MarkupCanvas.drawStrokes(strokes, color: color)
         }
+    }
+}
+
+// MARK: - The chat ("Your feedback": the list, one conversation, a screenshot)
+
+/// "Your feedback": every report sent from this install, newest activity first; each opens its conversation.
+final class ThreadsViewController: UITableViewController {
+    private var threads = AppDevFeedback.threads
+    private var loaded = !AppDevFeedback.threads.isEmpty
+    private var loading = false
+    private var error: String?
+
+    init() {
+        super.init(style: .insetGrouped)
+        title = "Your feedback"
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(doneTapped))
+        navigationItem.backButtonTitle = "Back"
+        AppDevFeedback.styleBar(navigationItem)
+        tableView.backgroundColor = .systemGroupedBackground
+        tableView.register(ThreadCell.self, forCellReuseIdentifier: ThreadCell.reuseID)
+        let pull = UIRefreshControl()
+        pull.addTarget(self, action: #selector(pulled), for: .valueChanged)
+        refreshControl = pull
+        updateBackground()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if loaded { threads = AppDevFeedback.threads }   // back from a conversation: its dot, its last message
+        tableView.reloadData()
+        updateBackground()
+        refresh()
+    }
+
+    @objc private func doneTapped() { dismiss(animated: true) }
+    @objc private func pulled() { refresh() }
+
+    func refresh() {
+        guard !loading else { return }
+        loading = true
+        Task { [weak self] in
+            let error = await AppDevFeedback.loadThreads()
+            guard let self else { return }
+            self.loading = false
+            self.loaded = true
+            self.error = error
+            if error == nil { self.threads = AppDevFeedback.threads }
+            self.refreshControl?.endRefreshing()
+            self.tableView.reloadData()
+            self.updateBackground()
+        }
+    }
+
+    /// Nothing to list: a spinner the first time, else why, with what to do.
+    private func updateBackground() {
+        guard threads.isEmpty else { tableView.backgroundView = nil; return }
+        guard loaded else {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            tableView.backgroundView = spinner
+            return
+        }
+        let failed = error != nil
+        let message = UILabel()
+        message.text = error ?? "No feedback yet. Shake your phone to send some."
+        message.font = .systemFont(ofSize: 15)
+        message.textColor = .secondaryLabel
+        message.textAlignment = .center
+        message.numberOfLines = 0
+        let button = AppDevFeedback.pillButton(failed ? "Try again" : "Send feedback", symbol: failed ? "arrow.clockwise" : nil) { [weak self] in
+            if failed { self?.refresh() } else { self?.sendFeedback() }
+        }
+        let stack = UIStackView(arrangedSubviews: [message, button])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 16
+        let wrap = UIView()
+        wrap.addSubview(stack)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: wrap.centerYAnchor, constant: -30),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: wrap.widthAnchor, constant: -64),
+        ])
+        tableView.backgroundView = wrap
+    }
+
+    /// Close the chat, then the usual sheet (with a screenshot of the app, not of this list).
+    private func sendFeedback() {
+        (navigationController ?? self).dismiss(animated: true) {
+            if !AppDevFeedback.presenting { AppDevFeedback.show() }
+        }
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { 1 }
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { threads.count }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard let cell = tableView.dequeueReusableCell(withIdentifier: ThreadCell.reuseID, for: indexPath) as? ThreadCell else {
+            return UITableViewCell()
+        }
+        cell.show(threads[indexPath.row])
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        navigationController?.pushViewController(ConversationViewController(threadID: threads[indexPath.row].id), animated: true)
+    }
+}
+
+/// A row: the screenshot (or a mic or note glyph), the note's first line, the last message, when, unread, Fixed.
+final class ThreadCell: UITableViewCell {
+    static let reuseID = "thread"
+    private let thumb = UIImageView()
+    private let titleLabel = UILabel()
+    private let previewLabel = UILabel()
+    private let dateLabel = UILabel()
+    private let dot = UIView()
+    private let fixedLabel = PaddedLabel()
+    private var threadID: String?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        accessoryType = .disclosureIndicator
+        thumb.layer.cornerRadius = 8
+        thumb.layer.cornerCurve = .continuous
+        thumb.clipsToBounds = true
+        thumb.backgroundColor = .tertiarySystemFill
+        thumb.tintColor = .secondaryLabel
+        titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        previewLabel.font = .systemFont(ofSize: 14)
+        previewLabel.textColor = .secondaryLabel
+        previewLabel.numberOfLines = 2
+        dateLabel.font = .systemFont(ofSize: 13)
+        dateLabel.textColor = .secondaryLabel
+        dateLabel.setContentHuggingPriority(.required, for: .horizontal)
+        dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        dot.backgroundColor = .systemBlue
+        dot.layer.cornerRadius = 4.5
+        fixedLabel.text = "Fixed"
+        fixedLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        fixedLabel.textColor = .systemGreen
+        fixedLabel.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.15)
+        fixedLabel.layer.cornerRadius = 9
+        fixedLabel.clipsToBounds = true
+        let top = UIStackView(arrangedSubviews: [titleLabel, dot, dateLabel])
+        top.spacing = 6
+        top.alignment = .center
+        let texts = UIStackView(arrangedSubviews: [top, previewLabel, fixedLabel])
+        texts.axis = .vertical
+        texts.alignment = .leading
+        texts.spacing = 3
+        let row = UIStackView(arrangedSubviews: [thumb, texts])
+        row.spacing = 12
+        row.alignment = .center
+        contentView.addSubview(row)
+        for v in [row, thumb, dot] { v.translatesAutoresizingMaskIntoConstraints = false }
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: contentView.layoutMarginsGuide.topAnchor, constant: 2),
+            row.bottomAnchor.constraint(equalTo: contentView.layoutMarginsGuide.bottomAnchor, constant: -2),
+            row.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.trailingAnchor),
+            thumb.widthAnchor.constraint(equalToConstant: 44),
+            thumb.heightAnchor.constraint(equalToConstant: 60),
+            dot.widthAnchor.constraint(equalToConstant: 9),
+            dot.heightAnchor.constraint(equalToConstant: 9),
+            top.widthAnchor.constraint(equalTo: texts.widthAnchor),
+            previewLabel.widthAnchor.constraint(equalTo: texts.widthAnchor),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func show(_ t: FeedbackThread) {
+        threadID = t.id
+        let unread = AppDevFeedback.isUnread(t)
+        titleLabel.text = AppDevFeedback.threadTitle(t)
+        previewLabel.text = AppDevFeedback.threadPreview(t)
+        previewLabel.textColor = unread ? .label : .secondaryLabel
+        dateLabel.text = AppDevFeedback.whenText(t.last ?? t.at)
+        dot.isHidden = !unread
+        fixedLabel.isHidden = t.status != "fixed"
+        accessibilityLabel = [unread ? "Unread" : nil, titleLabel.text, previewLabel.text, dateLabel.text,
+                              t.status == "fixed" ? "Fixed" : nil].compactMap { $0 }.joined(separator: ", ")
+        guard t.screenshot == true else {
+            glyph(t.voiceSeconds != nil ? "mic.fill" : "text.bubble.fill")
+            return
+        }
+        if let cached = AppDevFeedback.thumbs[t.id] { photo(cached); return }
+        glyph("photo")
+        let id = t.id
+        Task { [weak self] in
+            let image = await AppDevFeedback.thumbnail(thread: id)
+            guard let self, self.threadID == id, let image else { return }
+            self.photo(image)
+        }
+    }
+
+    private func glyph(_ name: String) {
+        thumb.contentMode = .center
+        thumb.image = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold))
+    }
+
+    private func photo(_ image: UIImage) {
+        thumb.contentMode = .scaleAspectFill
+        thumb.image = image
+    }
+}
+
+/// A one-line label with room around the text (the "Fixed" tag).
+final class PaddedLabel: UILabel {
+    var insets = UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)
+    override func drawText(in rect: CGRect) { super.drawText(in: rect.inset(by: insets)) }
+    override var intrinsicContentSize: CGSize {
+        let s = super.intrinsicContentSize
+        return CGSize(width: s.width + insets.left + insets.right, height: s.height + insets.top + insets.bottom)
+    }
+}
+
+/// One report and what was said since, as bubbles: theirs on the right, the makers' on the left; answer at the bottom.
+final class ConversationViewController: UIViewController, UITextViewDelegate {
+    let threadID: String
+    private var thread: FeedbackThread?
+    private var loadError: String?
+    private var pending: String?          // the reply being sent ("Sending…")
+    private var rendered = ""
+    private var scrolledOnce = false
+    private var poll: Task<Void, Never>?
+    private let scroll = UIScrollView()
+    private let stack = UIStackView()
+    private let input = UITextView()
+    private let placeholder = UILabel()
+    private let errorLabel = UILabel()
+    private var sendButton: UIButton?
+    private var inputHeight: NSLayoutConstraint?
+    private var lastScrollHeight: CGFloat = 0
+    static let maxLength = 2000
+
+    init(threadID: String) {
+        self.threadID = threadID
+        thread = AppDevFeedback.threads.first { $0.id == threadID }
+        super.init(nibName: nil, bundle: nil)
+        title = "Your feedback"
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemGroupedBackground
+        navigationItem.backButtonTitle = "Back"
+        AppDevFeedback.styleBar(navigationItem)
+
+        scroll.alwaysBounceVertical = true
+        scroll.keyboardDismissMode = .interactive
+        stack.axis = .vertical
+        stack.spacing = 10
+        scroll.addSubview(stack)
+
+        input.font = .preferredFont(forTextStyle: .body)
+        input.adjustsFontForContentSizeCategory = true
+        input.backgroundColor = .secondarySystemGroupedBackground
+        input.layer.cornerRadius = 20
+        input.layer.cornerCurve = .continuous
+        input.textContainerInset = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        input.delegate = self
+        input.accessibilityLabel = "Reply"
+        placeholder.text = "Reply"
+        placeholder.font = input.font
+        placeholder.adjustsFontForContentSizeCategory = true
+        placeholder.textColor = .placeholderText
+        input.addSubview(placeholder)
+        let send = AppDevFeedback.pillButton("Send", symbol: nil, prominent: true, height: 40) { [weak self] in self?.sendTapped() }
+        send.setContentHuggingPriority(.required, for: .horizontal)
+        send.setContentCompressionResistancePriority(.required, for: .horizontal)
+        sendButton = send
+        errorLabel.font = .systemFont(ofSize: 13)
+        errorLabel.textColor = .systemRed
+        errorLabel.numberOfLines = 0
+        errorLabel.isHidden = true
+        let row = UIStackView(arrangedSubviews: [input, send])
+        row.spacing = 8
+        row.alignment = .bottom
+        let bar = UIStackView(arrangedSubviews: [errorLabel, row])
+        bar.axis = .vertical
+        bar.spacing = 6
+        let line = UIView()
+        line.backgroundColor = .separator
+
+        for v in [scroll, bar, line] { view.addSubview(v) }
+        for v in [scroll, stack, bar, line, placeholder] { v.translatesAutoresizingMaskIntoConstraints = false }
+        let height = input.heightAnchor.constraint(equalToConstant: 40)
+        inputHeight = height
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: view.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 16),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32),
+            line.topAnchor.constraint(equalTo: scroll.bottomAnchor),
+            line.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            line.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            line.heightAnchor.constraint(equalToConstant: 1 / max(UIScreen.main.scale, 1)),
+            bar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            bar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            bar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),   // above the keyboard
+            height,
+            placeholder.topAnchor.constraint(equalTo: input.topAnchor, constant: 10),
+            placeholder.leadingAnchor.constraint(equalTo: input.leadingAnchor, constant: 15),
+        ])
+        render(scrollToEnd: true)
+        updateSend()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if let sheet = navigationController?.sheetPresentationController, sheet.selectedDetentIdentifier != .large {
+            sheet.animateChanges { sheet.selectedDetentIdentifier = .large }
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let thread { AppDevFeedback.markSeen(thread) }
+        poll?.cancel()
+        poll = Task { [weak self] in   // fresh now, then every 10 s while it is on screen
+            await self?.refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                if UIApplication.shared.applicationState == .active { await self.refresh() }
+            }
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        poll?.cancel()
+        poll = nil
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        resizeInput()
+        // the keyboard (or a taller field) took room: keep the newest message in sight
+        if lastScrollHeight > 0, scroll.bounds.height < lastScrollHeight - 1 { scrollToBottom(animated: false) }
+        lastScrollHeight = scroll.bounds.height
+    }
+
+    /// A reply came in for this conversation (the poll found it).
+    func refreshNow() { Task { [weak self] in await self?.refresh() } }
+
+    private func refresh() async {
+        let error = await AppDevFeedback.loadThreads()
+        if let fresh = AppDevFeedback.threads.first(where: { $0.id == threadID }) {
+            thread = fresh
+            loadError = nil
+        } else if thread == nil {
+            loadError = error ?? "This conversation is no longer here."
+        }
+        if let thread, viewIfLoaded?.window != nil { AppDevFeedback.markSeen(thread) }
+        render(scrollToEnd: isNearBottom)
+        updateSend()
+    }
+
+    private var isNearBottom: Bool {
+        scroll.contentOffset.y + scroll.bounds.height - scroll.adjustedContentInset.bottom >= scroll.contentSize.height - 60
+    }
+
+    private func scrollToBottom(animated: Bool) {
+        view.layoutIfNeeded()
+        let y = max(-scroll.adjustedContentInset.top,
+                    scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+        scroll.setContentOffset(CGPoint(x: 0, y: y), animated: animated)
+    }
+
+    // MARK: Bubbles
+
+    private func render(scrollToEnd: Bool) {
+        let key = [thread?.id ?? "", thread?.replies.map(\.id).joined(separator: ",") ?? "", pending ?? "", loadError ?? ""]
+            .joined(separator: "|")
+        guard key != rendered else { return }
+        rendered = key
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if let t = thread {
+            title = t.number.map { "Feedback #\($0)" } ?? "Your feedback"
+            stack.addArrangedSubview(caption("Sent " + AppDevFeedback.whenText(t.at), align: .center))
+            stack.addArrangedSubview(row(reportBubble(t), mine: true))
+            for m in t.replies {
+                if m.from == "team" {
+                    let name = caption("\(AppDevFeedback.appName) team \u{00B7} \(AppDevFeedback.whenText(m.at))", align: .natural)
+                    stack.addArrangedSubview(row(column([name, teamBubble(m)], alignment: .leading), mine: false))
+                } else {
+                    stack.addArrangedSubview(row(textBubble(m.text), mine: true))
+                }
+            }
+            if let pending {
+                let bubble = textBubble(pending)
+                bubble.alpha = 0.6
+                stack.addArrangedSubview(row(column([bubble, caption("Sending\u{2026}", align: .right)], alignment: .trailing), mine: true))
+            }
+        } else if let loadError {
+            stack.addArrangedSubview(caption(loadError, align: .center))
+        } else {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            stack.addArrangedSubview(spinner)
+        }
+        if scrollToEnd || !scrolledOnce {
+            scrollToBottom(animated: scrolledOnce)
+            scrolledOnce = thread != nil
+        }
+    }
+
+    private var mineColor: UIColor { view.tintColor ?? .systemBlue }
+
+    private func bubble(_ content: UIView, mine: Bool) -> UIView {
+        let b = UIView()
+        b.backgroundColor = mine ? mineColor : .secondarySystemGroupedBackground
+        b.layer.cornerRadius = 18
+        b.layer.cornerCurve = .continuous
+        b.addSubview(content)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: b.topAnchor, constant: 10),
+            content.bottomAnchor.constraint(equalTo: b.bottomAnchor, constant: -10),
+            content.leadingAnchor.constraint(equalTo: b.leadingAnchor, constant: 14),
+            content.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: -14),
+        ])
+        return b
+    }
+
+    private func text(_ s: String, mine: Bool, style: UIFont.TextStyle = .body) -> UILabel {
+        let l = UILabel()
+        l.text = s
+        l.font = .preferredFont(forTextStyle: style)
+        l.adjustsFontForContentSizeCategory = true
+        l.textColor = mine ? .white : .label
+        l.numberOfLines = 0
+        return l
+    }
+
+    private func textBubble(_ s: String) -> UIView { bubble(text(s, mine: true), mine: true) }
+
+    private func caption(_ s: String, align: NSTextAlignment) -> UILabel {
+        let l = UILabel()
+        l.text = s
+        l.font = .systemFont(ofSize: 12)
+        l.textColor = .secondaryLabel
+        l.textAlignment = align
+        l.numberOfLines = 0
+        return l
+    }
+
+    private func column(_ views: [UIView], alignment: UIStackView.Alignment) -> UIStackView {
+        let c = UIStackView(arrangedSubviews: views)
+        c.axis = .vertical
+        c.spacing = 4
+        c.alignment = alignment
+        return c
+    }
+
+    /// Theirs hug the right edge, the makers' the left; neither runs wider than the screen less 48 pt.
+    private func row(_ content: UIView, mine: Bool) -> UIView {
+        let r = UIView()
+        r.addSubview(content)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: r.topAnchor),
+            content.bottomAnchor.constraint(equalTo: r.bottomAnchor),
+            mine ? content.trailingAnchor.constraint(equalTo: r.trailingAnchor)
+                 : content.leadingAnchor.constraint(equalTo: r.leadingAnchor),
+            mine ? content.leadingAnchor.constraint(greaterThanOrEqualTo: r.leadingAnchor, constant: 48)
+                 : content.trailingAnchor.constraint(lessThanOrEqualTo: r.trailingAnchor, constant: -48),
+        ])
+        return r
+    }
+
+    /// The report itself: the marked screenshot (tap for the full one), the note, the voice note and its transcript.
+    private func reportBubble(_ t: FeedbackThread) -> UIView {
+        var parts: [UIView] = []
+        if t.screenshot == true {
+            let image = UIImageView()
+            image.contentMode = .scaleAspectFill
+            image.clipsToBounds = true
+            image.layer.cornerRadius = 12
+            image.layer.cornerCurve = .continuous
+            image.backgroundColor = UIColor.white.withAlphaComponent(0.2)
+            image.isUserInteractionEnabled = true
+            image.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(screenshotTapped)))
+            image.isAccessibilityElement = true
+            image.accessibilityLabel = "Your screenshot"
+            image.accessibilityTraits = [.image, .button]
+            image.translatesAutoresizingMaskIntoConstraints = false
+            let aspect = AppDevFeedback.thumbs[t.id].map { $0.size.width / max($0.size.height, 1) } ?? 0.46
+            NSLayoutConstraint.activate([
+                image.widthAnchor.constraint(equalToConstant: 120),
+                image.heightAnchor.constraint(equalTo: image.widthAnchor, multiplier: 1 / max(aspect, 0.2)),
+            ])
+            if let cached = AppDevFeedback.thumbs[t.id] {
+                image.image = cached
+            } else {
+                let id = t.id
+                Task { [weak image] in
+                    let loaded = await AppDevFeedback.thumbnail(thread: id)
+                    image?.image = loaded
+                }
+            }
+            parts.append(image)
+        }
+        let note = (t.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !note.isEmpty { parts.append(text(note, mine: true)) }
+        if let seconds = t.voiceSeconds {
+            let mic = UIImageView(image: UIImage(systemName: "mic.fill",
+                                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)))
+            mic.tintColor = .white
+            let length = UILabel()
+            length.text = "Voice note \(AppDevFeedback.clock(seconds))"
+            length.font = .systemFont(ofSize: 15, weight: .semibold)
+            length.textColor = .white
+            let voice = UIStackView(arrangedSubviews: [mic, length])
+            voice.spacing = 6
+            voice.alignment = .center
+            parts.append(voice)
+            if let transcript = t.transcript?.trimmingCharacters(in: .whitespacesAndNewlines), !transcript.isEmpty {
+                let small = text("\u{201C}\(transcript)\u{201D}", mine: true, style: .footnote)
+                small.textColor = UIColor.white.withAlphaComponent(0.85)
+                parts.append(small)
+            }
+        }
+        if parts.isEmpty { parts.append(text("Feedback", mine: true)) }
+        let c = column(parts, alignment: .leading)
+        c.spacing = 8
+        return bubble(c, mine: true)
+    }
+
+    /// A makers' message; "Install test build" when it carries a build for iOS (or for any platform).
+    private func teamBubble(_ m: ThreadMessage) -> UIView {
+        var parts: [UIView] = [text(m.text, mine: false)]
+        if let build = m.build, build.platform == nil || build.platform == "ios",
+           let link = build.link, let url = URL(string: link) {
+            parts.append(AppDevFeedback.pillButton("Install test build", symbol: "arrow.down.circle", prominent: true, height: 40) {
+                UIApplication.shared.open(url)
+            })
+        }
+        let c = column(parts, alignment: .leading)
+        c.spacing = 10
+        return bubble(c, mine: false)
+    }
+
+    @objc private func screenshotTapped() {
+        view.endEditing(true)
+        navigationController?.pushViewController(ScreenshotViewController(threadID: threadID), animated: true)
+    }
+
+    // MARK: Answering
+
+    func textViewDidChange(_ textView: UITextView) {
+        placeholder.isHidden = !input.text.isEmpty
+        resizeInput()
+        updateSend()
+    }
+
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        if let sheet = navigationController?.sheetPresentationController, sheet.selectedDetentIdentifier != .large {
+            sheet.animateChanges { sheet.selectedDetentIdentifier = .large }
+        }
+    }
+
+    /// One line to about four, then it scrolls.
+    private func resizeInput() {
+        guard input.bounds.width > 0, let font = input.font else { return }
+        let fit = input.sizeThatFits(CGSize(width: input.bounds.width, height: .greatestFiniteMagnitude)).height
+        let most = (font.lineHeight * 4 + input.textContainerInset.top + input.textContainerInset.bottom).rounded(.up)
+        let h = min(max(fit, 40), most)
+        if let inputHeight, abs(inputHeight.constant - h) > 0.5 { inputHeight.constant = h }
+    }
+
+    private func updateSend() {
+        let hasText = !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        sendButton?.isEnabled = hasText && pending == nil && thread != nil
+    }
+
+    private func showError(_ message: String?) {
+        errorLabel.text = message
+        errorLabel.isHidden = message == nil
+    }
+
+    private func sendTapped() {
+        let words = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, pending == nil, thread != nil else { return }
+        guard words.count <= Self.maxLength else { showError("Keep it under 2,000 characters."); return }
+        showError(nil)
+        pending = words
+        input.text = ""
+        textViewDidChange(input)
+        render(scrollToEnd: true)
+        let id = threadID
+        Task { [weak self] in
+            let result = await AppDevFeedback.postMessage(thread: id, text: words)
+            guard let self else { return }
+            self.pending = nil
+            switch result {
+            case .success(let message):
+                if var t = AppDevFeedback.threads.first(where: { $0.id == id }) ?? self.thread {
+                    if !t.replies.contains(where: { $0.id == message.id }) { t.messages = t.replies + [message] }
+                    self.thread = t
+                }
+            case .failure(let error):   // the words come back to the field, the reason under it
+                if self.input.text.isEmpty {
+                    self.input.text = words
+                    self.textViewDidChange(self.input)
+                }
+                self.showError(error.message)
+            }
+            self.render(scrollToEnd: true)
+            self.updateSend()
+        }
+    }
+}
+
+/// The marked screenshot of a report, full size; pinch or double-tap to zoom.
+final class ScreenshotViewController: UIViewController, UIScrollViewDelegate {
+    let threadID: String
+    private let scroll = UIScrollView()
+    private let imageView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+
+    init(threadID: String) {
+        self.threadID = threadID
+        super.init(nibName: nil, bundle: nil)
+        title = "Screenshot"
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemGroupedBackground
+        AppDevFeedback.styleBar(navigationItem)
+        scroll.delegate = self
+        scroll.minimumZoomScale = 1
+        scroll.maximumZoomScale = 4
+        scroll.contentInsetAdjustmentBehavior = .never
+        imageView.contentMode = .scaleAspectFit
+        imageView.isAccessibilityElement = true
+        imageView.accessibilityLabel = "Your screenshot"
+        scroll.addSubview(imageView)
+        view.addSubview(scroll)
+        view.addSubview(spinner)
+        for v in [scroll, spinner] { v.translatesAutoresizingMaskIntoConstraints = false }
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+        ])
+        let double = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
+        double.numberOfTapsRequired = 2
+        scroll.addGestureRecognizer(double)
+
+        imageView.image = AppDevFeedback.fullShots.object(forKey: threadID as NSString) ?? AppDevFeedback.thumbs[threadID]
+        if AppDevFeedback.fullShots.object(forKey: threadID as NSString) == nil {
+            spinner.startAnimating()
+            let id = threadID
+            Task { [weak self] in
+                let image = await AppDevFeedback.screenshot(thread: id)
+                guard let self else { return }
+                self.spinner.stopAnimating()
+                if let image { self.imageView.image = image }
+                else if self.imageView.image == nil { self.title = "No screenshot" }
+            }
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard scroll.zoomScale == 1 else { return }
+        imageView.frame = CGRect(origin: .zero, size: scroll.bounds.size)
+        scroll.contentSize = scroll.bounds.size
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    @objc private func doubleTapped(_ tap: UITapGestureRecognizer) {
+        if scroll.zoomScale > 1 { scroll.setZoomScale(1, animated: true); return }
+        let p = tap.location(in: imageView)
+        let size = CGSize(width: scroll.bounds.width / 2.5, height: scroll.bounds.height / 2.5)
+        scroll.zoom(to: CGRect(x: p.x - size.width / 2, y: p.y - size.height / 2, width: size.width, height: size.height), animated: true)
     }
 }

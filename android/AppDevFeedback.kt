@@ -1,9 +1,10 @@
 // AppDev feedback for Android: shake to send feedback (a marked-up screenshot and a note) to the
-// app's AppDev studio, and see the developer's replies. One file, plain Android Views, no
-// dependencies. minSdk 24. Needs <uses-permission android:name="android.permission.INTERNET"/>;
+// app's AppDev studio, and talk with the app's makers about it in a small in-app chat. One file,
+// plain Android Views, no dependencies. minSdk 24. Needs <uses-permission android:name="android.permission.INTERNET"/>;
 // <uses-permission android:name="android.permission.RECORD_AUDIO"/> as well turns on voice notes.
 //
 //   AppDevFeedback.start(application, key = "fb_...")
+//   AppDevFeedback.showConversations(activity)   // the person's feedback and the makers' replies
 //
 // Shake detection follows the idea of Square's seismic (sustained acceleration over a short
 // window, not a single spike); capture follows the PixelCopy-with-draw-fallback approach used by
@@ -26,6 +27,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
@@ -68,23 +70,28 @@ import android.text.TextPaint
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.method.LinkMovementMethod
+import android.text.util.Linkify
 import android.text.style.ClickableSpan
 import android.text.style.StyleSpan
 import android.util.Base64
 import android.util.Log
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
@@ -118,6 +125,8 @@ object AppDevFeedback {
     private const val VOICE_MAX_BYTES = 2_000_000L // the encoded file, before base64
     private const val VOICE_PREFIX = "appdev-voice-"
     private const val MIC_REQUEST = 4711
+    private const val CHAT_POLL_MS = 10_000L
+    private const val BANNER_MS = 6_000L
 
     /** Show an optional "Your email or name (optional)" field. */
     @JvmStatic @Volatile var askContact: Boolean = false
@@ -141,11 +150,13 @@ object AppDevFeedback {
     private var current: WeakReference<Activity>? = null
     private var isResumed = false
     private var showing = false
-    private var replyShowing = false
+    private var chat: ChatScreen? = null // the open chat, if any
     private var sheetPaused: (() -> Unit)? = null // the open sheet stops recording and playback when its activity pauses
     private var pollUntil = 0L
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "appdev-feedback").apply { isDaemon = true } }
+    // the chat's reads and replies, so they never wait behind an upload in [io]
+    private val chatIo = Executors.newFixedThreadPool(2) { r -> Thread(r, "appdev-feedback-chat").apply { isDaemon = true } }
     private val flushing = AtomicBoolean(false)
     private val fetching = AtomicBoolean(false)
 
@@ -181,6 +192,15 @@ object AppDevFeedback {
         main.post { open(activity) }
     }
 
+    /**
+     * Open the person's feedback conversations over [activity]: what they sent, the makers'
+     * replies, and a way to answer (for a "Your feedback" menu item).
+     */
+    @JvmStatic
+    fun showConversations(activity: Activity) {
+        main.post { openChat(activity, null) }
+    }
+
     private fun resumed(): Activity? = if (isResumed) current?.get()?.takeIf { usable(it) } else null
 
     private fun usable(a: Activity) = !a.isFinishing && !a.isDestroyed
@@ -194,6 +214,7 @@ object AppDevFeedback {
             flushOutbox()
             fetchReplies()
             schedulePoll()
+            chat?.refresh()
         }
 
         override fun onActivityPaused(activity: Activity) {
@@ -206,6 +227,7 @@ object AppDevFeedback {
 
         override fun onActivityDestroyed(activity: Activity) {
             if (current?.get() === activity) current = null
+            if (chat?.activity === activity) chat = null
         }
 
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
@@ -297,11 +319,11 @@ object AppDevFeedback {
         done(drawn())
     }
 
-    /** Longest side at most 2000 px. */
-    private fun fit(b: Bitmap): Bitmap {
+    /** Longest side at most [limit] px. */
+    private fun fit(b: Bitmap, limit: Int = 2000): Bitmap {
         val longest = max(b.width, b.height)
-        if (longest <= 2000) return b
-        val s = 2000f / longest
+        if (longest <= limit) return b
+        val s = limit.toFloat() / longest
         val out = Bitmap.createScaledBitmap(b, (b.width * s).roundToInt().coerceAtLeast(1), (b.height * s).roundToInt().coerceAtLeast(1), true)
         if (out !== b) b.recycle()
         return out
@@ -339,7 +361,7 @@ object AppDevFeedback {
         }
     }
 
-    // ---- UI: the feedback sheet, the drawing view, the reply dialog. Layout, colours, copy. ----
+    // ---- UI: the feedback sheet, the drawing view, the chat, the reply banner. Layout, colours, copy.
 
     private object Ui {
         fun sent(ctx: Context, outcome: FeedbackWire.Outcome, queued: Boolean) {
@@ -367,28 +389,23 @@ object AppDevFeedback {
             timeInMillis = ms; set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
         }.timeInMillis
 
-        /** Shows one reply; [done] runs when it is dismissed. Returns false when it could not be shown. */
-        fun reply(activity: Activity, reply: FeedbackWire.Reply, sentAt: Long?, done: () -> Unit): Boolean {
-            val app = appLabel(activity)
-            val from = if (sentAt != null) "To your feedback from ${day(sentAt)}" else "To your feedback"
-            val b = AlertDialog.Builder(activity)
-                .setTitle("The makers of $app replied")
-                .setMessage("$from\n\n${reply.text}")
-                .setOnDismissListener { done() }
-            val link = reply.installLink
-            if (link != null) {
-                b.setPositiveButton("Install test build") { _, _ ->
-                    try {
-                        activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
-                    } catch (e: ActivityNotFoundException) {
-                        Toast.makeText(activity, "No app here can open the test build link.", Toast.LENGTH_LONG).show()
-                    }
-                }
-                b.setNegativeButton("Later", null)
-            } else {
-                b.setPositiveButton("OK", null)
+        /** For a list or a bubble: the time today, else the day ("Tuesday", a date). */
+        fun stamp(at: Long): String {
+            val d = day(at)
+            return if (d == "today") DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(at)) else d
+        }
+
+        fun clock(ms: Long): String {
+            val s = (ms / 1000).coerceAtLeast(0)
+            return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+        }
+
+        fun openLink(activity: Activity, link: String) {
+            try {
+                activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+            } catch (e: ActivityNotFoundException) {
+                Toast.makeText(activity, "No app here can open the test build link.", Toast.LENGTH_LONG).show()
             }
-            return try { b.show(); true } catch (e: RuntimeException) { false }
         }
     }
 
@@ -408,6 +425,11 @@ object AppDevFeedback {
         val outlineVariant = pick(activity, "colorOutlineVariant", 0xFFCAC4D0.toInt(), 0xFF49454F.toInt())
         val secondaryContainer = pick(activity, "colorSecondaryContainer", 0xFFE8DEF8.toInt(), 0xFF4A4458.toInt())
         val onSecondaryContainer = pick(activity, "colorOnSecondaryContainer", 0xFF1D192B.toInt(), 0xFFE8DEF8.toInt())
+        // the chat: their own bubbles, the makers' bubbles and the reply banner, and a failed send
+        val primaryContainer = pick(activity, "colorPrimaryContainer", 0xFFEADDFF.toInt(), 0xFF4F378B.toInt())
+        val onPrimaryContainer = pick(activity, "colorOnPrimaryContainer", 0xFF21005D.toInt(), 0xFFEADDFF.toInt())
+        val surfaceContainer = pick(activity, "colorSurfaceContainerHighest", 0xFFE6E0E9.toInt(), 0xFF36343B.toInt())
+        val error = pick(activity, "colorError", 0xFFB3261E.toInt(), 0xFFF2B8B5.toInt())
         // one strong red in both themes: the marks are burned into the screenshot, which may be light or dark whatever the phone's theme
         val mark = 0xFFE53935.toInt()
 
@@ -427,7 +449,7 @@ object AppDevFeedback {
 
     private fun withAlpha(color: Int, alpha: Float) = (color and 0x00FFFFFF) or ((alpha * 255).roundToInt() shl 24)
 
-    /** The icons the sheet needs, drawn on a 24-unit grid. */
+    /** The icons the sheet and the chat need, drawn on a 24-unit grid. */
     private class Icon(private val kind: Int, color: Int) : Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
@@ -464,6 +486,16 @@ object AppDevFeedback {
                     paint.strokeWidth = 2.5f
                     path.moveTo(9f, 6f); path.lineTo(9f, 18f); path.moveTo(15f, 6f); path.lineTo(15f, 18f)
                 }
+                BACK -> { path.moveTo(20f, 12f); path.lineTo(4f, 12f); path.moveTo(10f, 6f); path.lineTo(4f, 12f); path.lineTo(10f, 18f) }
+                CHAT -> {
+                    path.moveTo(6f, 4f); path.lineTo(18f, 4f); path.quadTo(21f, 4f, 21f, 7f); path.lineTo(21f, 14f)
+                    path.quadTo(21f, 17f, 18f, 17f); path.lineTo(12f, 17f); path.lineTo(8f, 21f); path.lineTo(8f, 17f)
+                    path.lineTo(6f, 17f); path.quadTo(3f, 17f, 3f, 14f); path.lineTo(3f, 7f); path.quadTo(3f, 4f, 6f, 4f); path.close()
+                }
+                NOTE -> {
+                    path.addRoundRect(RectF(5f, 3f, 19f, 21f), 2f, 2f, Path.Direction.CW)
+                    path.moveTo(8.5f, 8f); path.lineTo(15.5f, 8f); path.moveTo(8.5f, 12f); path.lineTo(15.5f, 12f); path.moveTo(8.5f, 16f); path.lineTo(12.5f, 16f)
+                }
                 else -> { paint.style = Paint.Style.FILL; path.addCircle(12f, 12f, 5f, Path.Direction.CW) } // DOT
             }
             canvas.drawPath(path, paint)
@@ -475,23 +507,71 @@ object AppDevFeedback {
         @Deprecated("Deprecated in Java")
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 
-        companion object { const val CLOSE = 0; const val UNDO = 1; const val MIC = 2; const val PLAY = 3; const val PAUSE = 4; const val DOT = 5 }
+        companion object {
+            const val CLOSE = 0; const val UNDO = 1; const val MIC = 2; const val PLAY = 3; const val PAUSE = 4; const val DOT = 5
+            const val BACK = 6; const val CHAT = 7; const val NOTE = 8
+        }
+    }
+
+    private fun dialogTheme(c: Palette) =
+        if (c.night) android.R.style.Theme_DeviceDefault_NoActionBar else android.R.style.Theme_DeviceDefault_Light_NoActionBar
+
+    private fun dp(c: Context, v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), c.resources.displayMetrics).roundToInt()
+
+    /** The pill every button in the sheet and the chat is: 40 dp high, fully round, medium 14 sp. */
+    private fun stylePill(view: TextView, bg: GradientDrawable, rippleOn: Int) {
+        val c = view.context
+        bg.cornerRadius = dp(c, 20).toFloat()
+        view.background = RippleDrawable(ColorStateList.valueOf(withAlpha(rippleOn, 0.12f)), bg, null)
+        view.gravity = Gravity.CENTER
+        view.minHeight = dp(c, 40)
+        view.setPadding(dp(c, 24), 0, dp(c, 24), 0)
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        view.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        view.isAllCaps = false
+        view.isClickable = true
+        view.isFocusable = true
+    }
+
+    /** A full-screen dialog window in the palette's surface, edge to edge, with the bars and the keyboard as [root]'s padding. */
+    private fun dress(dialog: Dialog, root: View, c: Palette) {
+        val m = ViewGroup.LayoutParams.MATCH_PARENT
+        dialog.window?.let { win ->
+            win.setLayout(m, m)
+            win.setBackgroundDrawable(ColorDrawable(c.surface))
+            @Suppress("DEPRECATION")
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            @Suppress("DEPRECATION") run {
+                win.statusBarColor = if (Build.VERSION.SDK_INT >= 30) Color.TRANSPARENT else c.surface
+                win.navigationBarColor = if (Build.VERSION.SDK_INT >= 30) Color.TRANSPARENT else c.surface
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                @Suppress("DEPRECATION") // still needed below API 35, where it is not the default
+                win.setDecorFitsSystemWindows(false)
+                val light = if (c.night) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                win.insetsController?.setSystemBarsAppearance(light, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+                root.setOnApplyWindowInsetsListener { v, insets ->
+                    val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
+                    v.setPadding(i.left, i.top, i.right, i.bottom)
+                    WindowInsets.CONSUMED
+                }
+            } else if (!c.night) {
+                @Suppress("DEPRECATION")
+                win.decorView.systemUiVisibility = win.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+        }
     }
 
     private class FeedbackScreen(private val activity: Activity, shot: Bitmap?) {
         private val c = Palette(activity)
         private val app = Ui.appLabel(activity)
-        private val dialog = Dialog(
-            activity,
-            if (c.night) android.R.style.Theme_DeviceDefault_NoActionBar else android.R.style.Theme_DeviceDefault_Light_NoActionBar,
-        )
+        private val dialog = Dialog(activity, dialogTheme(c))
         private val marks = shot?.let { MarkView(activity, it, c.mark, c.outlineVariant) }
         private val text = EditText(activity)
         private val contact = if (askContact) EditText(activity) else null
         private val sendBg = GradientDrawable()
         private val sendButton = TextView(activity)
         private val tonal = ArrayList<View>()
-        private val medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         private val consent = TextView(activity)
 
         // voice note: one pill (record, then stop, then play/pause) and, once there is a note, record-again and delete
@@ -517,18 +597,7 @@ object AppDevFeedback {
 
         private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), activity.resources.displayMetrics).roundToInt()
 
-        private fun pill(view: TextView, bg: GradientDrawable, rippleOn: Int) {
-            bg.cornerRadius = dp(20).toFloat()
-            view.background = RippleDrawable(ColorStateList.valueOf(withAlpha(rippleOn, 0.12f)), bg, null)
-            view.gravity = Gravity.CENTER
-            view.minHeight = dp(40)
-            view.setPadding(dp(24), 0, dp(24), 0)
-            view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            view.typeface = medium
-            view.isAllCaps = false
-            view.isClickable = true
-            view.isFocusable = true
-        }
+        private fun pill(view: TextView, bg: GradientDrawable, rippleOn: Int) = stylePill(view, bg, rippleOn)
 
         /** [marksOnly]: enabled only while the screenshot has marks (Undo, Clear). */
         private fun tonalButton(label: String, icon: Int?, marksOnly: Boolean = true, onClick: () -> Unit) = TextView(activity).apply {
@@ -607,10 +676,7 @@ object AppDevFeedback {
 
         // ---- voice note ----
 
-        private fun clock(ms: Long): String {
-            val s = (ms / 1000).coerceAtLeast(0)
-            return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
-        }
+        private fun clock(ms: Long) = Ui.clock(ms)
 
         private fun showVoice() {
             if (!voiceOn || !::voicePill.isInitialized) return
@@ -789,7 +855,7 @@ object AppDevFeedback {
             s.append("Model, Android version, language and region, network, battery, storage\n\n")
             head("The app")
             s.append("Version, installed from, screen, text size, appearance\n\n")
-            s.append("When the makers answer, or have a test build with a fix, it shows here in $app the next time you open it.")
+            s.append("When the makers answer, or have a test build with a fix, it shows here in $app the next time you open it, and you can write back.")
             try {
                 AlertDialog.Builder(activity).setTitle("What’s sent").setMessage(s).setPositiveButton("OK", null).show()
             } catch (e: RuntimeException) { /* window gone */ }
@@ -823,6 +889,13 @@ object AppDevFeedback {
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, w, 1f))
+            if (hasSent(activity)) {
+                // their earlier feedback and the makers' replies
+                bar.addView(iconButton(Icon.CHAT, "Your feedback") {
+                    dialog.dismiss()
+                    main.post { openChat(activity, null) }
+                }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(4) })
+            }
             sendButton.text = "Send"
             pill(sendButton, sendBg, c.onPrimary)
             sendButton.setOnClickListener { send() }
@@ -903,30 +976,7 @@ object AppDevFeedback {
                 releaseVoice()
                 marks?.release()
             }
-            dialog.window?.let { win ->
-                win.setLayout(m, m)
-                win.setBackgroundDrawable(ColorDrawable(c.surface))
-                @Suppress("DEPRECATION")
-                win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-                @Suppress("DEPRECATION") run {
-                    win.statusBarColor = if (Build.VERSION.SDK_INT >= 30) Color.TRANSPARENT else c.surface
-                    win.navigationBarColor = if (Build.VERSION.SDK_INT >= 30) Color.TRANSPARENT else c.surface
-                }
-                if (Build.VERSION.SDK_INT >= 30) {
-                    @Suppress("DEPRECATION") // still needed below API 35, where it is not the default
-                    win.setDecorFitsSystemWindows(false)
-                    val light = if (c.night) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                    win.insetsController?.setSystemBarsAppearance(light, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
-                    root.setOnApplyWindowInsetsListener { v, insets ->
-                        val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
-                        v.setPadding(i.left, i.top, i.right, i.bottom)
-                        WindowInsets.CONSUMED
-                    }
-                } else if (!c.night) {
-                    @Suppress("DEPRECATION")
-                    win.decorView.systemUiVisibility = win.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                }
-            }
+            dress(dialog, root, c)
             dialog.show()
         }
 
@@ -1033,6 +1083,792 @@ object AppDevFeedback {
             }
             invalidate()
             return true
+        }
+    }
+
+    // ---- the chat: the person's feedback, the makers' replies, and their answers -------------
+
+    /** Opens the chat over [activity]: the list of conversations and, with [thread], that one on top of it. */
+    private fun openChat(activity: Activity, thread: String?) {
+        if (!usable(activity)) return
+        if (key == null) { Log.w(TAG, "call AppDevFeedback.start(...) first"); return }
+        val open = chat?.takeIf { it.alive() }
+        if (open != null) { thread?.let { open.openThread(it) }; return }
+        chat = null
+        try {
+            ChatScreen(activity).also { chat = it }.show(thread)
+        } catch (e: RuntimeException) {
+            chat = null
+            Log.w(TAG, "could not open the chat: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** The conversations last loaded, so the chat opens with them at once while it asks again. */
+    private var knownThreads: List<FeedbackWire.Conversation>? = null
+
+    /** Screenshots of earlier reports, scaled down and kept in memory. Main thread. */
+    private object Shots {
+        private const val LONGEST = 540
+        private val cache = object : LruCache<String, Bitmap>(min(Runtime.getRuntime().maxMemory() / 16, 16L * 1024 * 1024).toInt()) {
+            override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+        }
+        private val none = HashSet<String>() // threads without one (404)
+        private val waiting = HashMap<String, MutableList<(Bitmap?) -> Unit>>()
+
+        fun cached(id: String): Bitmap? = cache.get(id)
+
+        fun load(c: Context, id: String, done: (Bitmap?) -> Unit) {
+            cache.get(id)?.let { done(it); return }
+            if (id in none) { done(null); return }
+            waiting[id]?.let { it.add(done); return }
+            val url = shotUrl(c, id) ?: run { done(null); return }
+            waiting[id] = mutableListOf(done)
+            chatIo.execute {
+                var gone = false
+                val bmp = try {
+                    val (code, bytes) = fetchImage(url)
+                    gone = code == 404
+                    bytes?.let { decode(it, LONGEST, Bitmap.Config.RGB_565) }
+                } catch (e: IOException) { null }
+                main.post {
+                    if (bmp != null) cache.put(id, bmp) else if (gone) none.add(id)
+                    waiting.remove(id)?.forEach { it(bmp) }
+                }
+            }
+        }
+
+        fun shotUrl(c: Context, id: String): String? =
+            base()?.let { "$it/threads/${URLEncoder.encode(id, "UTF-8")}/screenshot?token=${token(c)}" }
+
+        /** Decodes at most about [longest] px on the long side. */
+        fun decode(bytes: ByteArray, longest: Int, config: Bitmap.Config): Bitmap? {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= longest) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = config }
+            val b = try { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) } catch (e: OutOfMemoryError) { null } ?: return null
+            return try { fit(b, longest) } catch (e: OutOfMemoryError) { b }
+        }
+    }
+
+    /** Thread id -> the newest makers' message the person has seen there, for the unread dots. Main thread. */
+    private object Seen {
+        fun all(c: Context): JSONObject =
+            try { JSONObject(prefs(c).getString("threadSeen", "{}") ?: "{}") } catch (e: org.json.JSONException) { JSONObject() }
+
+        fun unread(t: FeedbackWire.Conversation, seen: JSONObject): Boolean {
+            val team = t.lastTeamAt ?: return false
+            return team > seen.optLong(t.id, 0L)
+        }
+
+        fun mark(c: Context, t: FeedbackWire.Conversation) {
+            val team = t.lastTeamAt ?: return
+            val map = all(c)
+            if (map.optLong(t.id, 0L) >= team) return
+            map.put(t.id, team)
+            val keys = map.keys().asSequence().toList()
+            if (keys.size > 100) keys.sortedBy { map.optLong(it) }.take(keys.size - 100).forEach { map.remove(it) }
+            val p = prefs(c)
+            // read here, so the banner never announces it afterwards
+            p.edit().putString("threadSeen", map.toString()).putLong("replyAt", max(p.getLong("replyAt", 0L), team)).apply()
+        }
+    }
+
+    /** The note at the top of the app that says the makers replied. Never more than one; it goes by itself. */
+    private object Banner {
+        private var view: WeakReference<View>? = null
+        private var replies: List<FeedbackWire.Reply> = emptyList()
+        private val hide = Runnable { dismiss() }
+
+        fun show(activity: Activity, fresh: List<FeedbackWire.Reply>): Boolean {
+            val decor = activity.window?.peekDecorView() as? ViewGroup ?: return false
+            val old = view?.get()?.takeIf { it.parent != null }
+            val all = (if (old != null) replies + fresh else fresh).distinctBy { it.id.ifEmpty { "${it.at}" } }
+            val c = Palette(activity)
+            val app = Ui.appLabel(activity)
+            val one = all.singleOrNull()
+            val title = if (one != null) "$app replied" else "${all.size} new replies"
+            val preview = one?.text?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: "Tap to read them."
+
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(activity, 16), dp(activity, 12), dp(activity, 16), dp(activity, 12))
+                val bg = GradientDrawable().apply { cornerRadius = dp(activity, 16).toFloat(); setColor(c.surfaceContainer) }
+                background = RippleDrawable(ColorStateList.valueOf(withAlpha(c.onSurface, 0.12f)), bg, null)
+                elevation = dp(activity, 6).toFloat()
+                isClickable = true
+                contentDescription = "$title. $preview"
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                setOnClickListener {
+                    dismiss()
+                    resumed()?.let { a -> openChat(a, one?.feedback) }
+                }
+            }
+            card.addView(ImageView(activity).apply { setImageDrawable(Icon(Icon.CHAT, c.primary)) }, LinearLayout.LayoutParams(dp(activity, 24), dp(activity, 24)))
+            val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(activity).apply {
+                text = title
+                setTextColor(c.onSurface)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            col.addView(TextView(activity).apply {
+                text = preview
+                setTextColor(c.onSurfaceVariant)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(activity, 16) })
+
+            val frame = FrameLayout(activity).apply { clipToPadding = false; clipChildren = false }
+            val top = decor.rootWindowInsets?.let { i ->
+                if (Build.VERSION.SDK_INT >= 30) i.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
+                else @Suppress("DEPRECATION") i.systemWindowInsetTop
+            } ?: 0
+            frame.setPadding(dp(activity, 12), top + dp(activity, 8), dp(activity, 12), dp(activity, 8))
+            frame.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            try {
+                if (old != null) (old.parent as? ViewGroup)?.removeView(old) // replaced in place: never two
+                decor.addView(frame, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+            } catch (e: RuntimeException) { return false }
+            if (old == null) {
+                card.translationY = -dp(activity, 120).toFloat() - top
+                card.alpha = 0f
+                card.animate().translationY(0f).alpha(1f).setDuration(220L).start()
+            }
+            view = WeakReference(frame)
+            replies = all
+            main.removeCallbacks(hide)
+            main.postDelayed(hide, BANNER_MS)
+            return true
+        }
+
+        fun dismiss() {
+            main.removeCallbacks(hide)
+            val v = view?.get() ?: return
+            view = null
+            replies = emptyList()
+            val card = (v as? ViewGroup)?.getChildAt(0) ?: run { (v.parent as? ViewGroup)?.removeView(v); return }
+            card.animate().translationY(-card.bottom.toFloat()).alpha(0f).setDuration(180L)
+                .withEndAction { (v.parent as? ViewGroup)?.removeView(v) }.start()
+        }
+    }
+
+    /** A ScrollView that refreshes when pulled down from the top (no SwipeRefreshLayout: no dependencies). */
+    private class PullScroll(context: Context) : ScrollView(context) {
+        var onPull: () -> Unit = {}
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private val trigger = dp(context, 64).toFloat()
+        private var startY = 0f
+        private var armed = false
+        private var pulling = false
+
+        override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { startY = e.y; armed = !canScrollVertically(-1); pulling = false }
+                MotionEvent.ACTION_MOVE -> if (armed) {
+                    val dy = e.y - startY
+                    if (!pulling && dy > slop && !canScrollVertically(-1)) {
+                        pulling = true
+                        // the rows under the finger must not take it as a tap
+                        val cancel = MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                    } else if (!pulling && dy < -slop) {
+                        armed = false
+                    }
+                    if (pulling) { getChildAt(0)?.translationY = (dy / 2f).coerceIn(0f, trigger); return true }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (pulling) {
+                    val far = (e.y - startY) / 2f >= trigger
+                    getChildAt(0)?.animate()?.translationY(0f)?.setDuration(150L)?.start()
+                    pulling = false
+                    armed = false
+                    if (far && e.actionMasked == MotionEvent.ACTION_UP) onPull()
+                    return true
+                }
+            }
+            return super.dispatchTouchEvent(e)
+        }
+    }
+
+    /** The marked screenshot of a report, full screen; a tap or Back closes it. */
+    private fun viewShot(activity: Activity, id: String) {
+        val m = ViewGroup.LayoutParams.MATCH_PARENT
+        val d = Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar)
+        val image = ImageView(activity).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+            contentDescription = "Your screenshot. Tap to close."
+            Shots.cached(id)?.let { setImageBitmap(it) }
+            setOnClickListener { d.dismiss() }
+        }
+        d.setContentView(image)
+        d.window?.let { win -> win.setLayout(m, m); win.setBackgroundDrawable(ColorDrawable(Color.BLACK)) }
+        try { d.show() } catch (e: RuntimeException) { return }
+        val url = Shots.shotUrl(activity.applicationContext, id) ?: return
+        chatIo.execute {
+            val full = try { fetchImage(url).second?.let { Shots.decode(it, 2000, Bitmap.Config.ARGB_8888) } } catch (e: IOException) { null }
+            if (full != null) main.post { if (d.isShowing) image.setImageBitmap(full) }
+        }
+    }
+
+    /** The chat: "Your feedback" (one row per report) and, on top of it, one conversation. */
+    private class ChatScreen(val activity: Activity) {
+        private val c = Palette(activity)
+        private val app = Ui.appLabel(activity)
+        private val medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        private val dialog = object : Dialog(activity, dialogTheme(c)) {
+            @Deprecated("Deprecated in Java")
+            @Suppress("DEPRECATION")
+            override fun onBackPressed() { if (!back()) super.onBackPressed() }
+        }
+        private val m = ViewGroup.LayoutParams.MATCH_PARENT
+        private val w = ViewGroup.LayoutParams.WRAP_CONTENT
+
+        private val nav = ImageView(activity)
+        private val title = TextView(activity)
+        private val fixedChip = TextView(activity)
+        private val body = FrameLayout(activity)
+        private val listView = LinearLayout(activity)
+        private val note = TextView(activity) // "Loading…", "Refreshing…", errors, over the list
+        private val listScroll = PullScroll(activity)
+        private val listBox = LinearLayout(activity)
+
+        private var threads: List<FeedbackWire.Conversation> = knownThreads ?: emptyList()
+        private var loaded = knownThreads != null
+        private var loading = false
+        private var wanted: String? = null // a conversation asked for before the list came
+        private var talk: Talk? = null
+
+        // while a conversation is open, it is asked for again every 10 s
+        private val tick = object : Runnable {
+            override fun run() {
+                if (talk != null && resumed() != null) refresh()
+                main.postDelayed(this, CHAT_POLL_MS)
+            }
+        }
+
+        private fun dp(v: Int) = dp(activity, v)
+
+        fun alive() = usable(activity) && dialog.isShowing
+
+        fun show(thread: String?) {
+            val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(c.surface) }
+
+            // top bar: close (back in a conversation), title, "Fixed"
+            val bar = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), 0, dp(16), 0)
+            }
+            nav.scaleType = ImageView.ScaleType.CENTER_INSIDE
+            nav.setPadding(dp(12), dp(12), dp(12), dp(12))
+            nav.background = RippleDrawable(ColorStateList.valueOf(withAlpha(c.onSurface, 0.12f)), null, null)
+            nav.isClickable = true
+            nav.setOnClickListener { if (!back()) dialog.dismiss() }
+            bar.addView(nav, LinearLayout.LayoutParams(dp(48), dp(48)))
+            title.setTextColor(c.onSurface)
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            title.setPadding(dp(4), 0, dp(8), 0)
+            title.isSingleLine = true
+            title.ellipsize = TextUtils.TruncateAt.END
+            bar.addView(title, LinearLayout.LayoutParams(0, w, 1f))
+            chip(fixedChip, "Fixed")
+            fixedChip.visibility = View.GONE
+            bar.addView(fixedChip, LinearLayout.LayoutParams(w, w))
+            root.addView(bar, LinearLayout.LayoutParams(m, dp(64)))
+
+            listView.orientation = LinearLayout.VERTICAL
+            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            note.gravity = Gravity.CENTER
+            note.setPadding(dp(16), dp(4), dp(16), dp(8))
+            showNote(null)
+            listView.addView(note, LinearLayout.LayoutParams(m, w))
+            listBox.orientation = LinearLayout.VERTICAL
+            listScroll.isFillViewport = true
+            listScroll.onPull = { if (!loading) { showNote("Refreshing…"); refresh() } }
+            listScroll.addView(listBox, FrameLayout.LayoutParams(m, w))
+            listView.addView(listScroll, LinearLayout.LayoutParams(m, 0, 1f))
+            root.addView(body, LinearLayout.LayoutParams(m, 0, 1f))
+
+            dialog.setContentView(root)
+            dialog.setOnDismissListener {
+                if (chat === this) chat = null
+                main.removeCallbacks(tick)
+            }
+            dress(dialog, root, c)
+            showList()
+            dialog.show()
+            refresh()
+            if (thread != null) openThread(thread)
+            main.postDelayed(tick, CHAT_POLL_MS)
+        }
+
+        /** Back: from a conversation to the list. False when there is nowhere to go back to. */
+        private fun back(): Boolean {
+            if (talk == null) return false
+            showList()
+            return true
+        }
+
+        private fun chip(v: TextView, label: String) {
+            v.text = label
+            v.setTextColor(c.onSecondaryContainer)
+            v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            v.typeface = medium
+            v.background = GradientDrawable().apply { cornerRadius = dp(8).toFloat(); setColor(c.secondaryContainer) }
+            v.setPadding(dp(8), dp(2), dp(8), dp(2))
+        }
+
+        private fun showNote(text: String?, isError: Boolean = false) {
+            note.text = text ?: ""
+            note.setTextColor(if (isError) c.error else c.onSurfaceVariant)
+            note.visibility = if (text == null) View.GONE else View.VISIBLE
+        }
+
+        fun refresh() {
+            if (loading || !alive()) return
+            val url = base() ?: return
+            val ctx = activity.applicationContext
+            loading = true
+            if (!loaded) showNote("Loading…")
+            chatIo.execute {
+                var list: List<FeedbackWire.Conversation>? = null
+                var err: String? = null
+                try {
+                    val (code, text) = http("GET", "$url/threads?token=${token(ctx)}")
+                    if (code == 200) list = FeedbackWire.parseThreads(text)
+                    else { Log.w(TAG, "threads: HTTP $code"); err = "Could not load your feedback. Pull down to try again." }
+                } catch (e: IOException) {
+                    err = "No connection. Pull down to try again."
+                } catch (e: org.json.JSONException) {
+                    err = "Could not load your feedback. Pull down to try again."
+                }
+                main.post { loaded(list, err) }
+            }
+        }
+
+        private fun loaded(list: List<FeedbackWire.Conversation>?, err: String?) {
+            loading = false
+            if (!alive()) return
+            if (list == null) {
+                showNote(err, isError = true)
+                return
+            }
+            showNote(null)
+            threads = list
+            loaded = true
+            knownThreads = list
+            if (list.isNotEmpty()) prefs(activity).edit().putBoolean("threads", true).apply()
+            val want = wanted
+            val t = talk
+            when {
+                want != null -> openThread(want)
+                t != null -> list.firstOrNull { it.id == t.id }?.let {
+                    t.update(it)
+                    Seen.mark(activity, it)
+                    fixedChip.visibility = if (it.status == "fixed") View.VISIBLE else View.GONE
+                }
+                else -> renderList()
+            }
+        }
+
+        private fun showList() {
+            talk = null
+            body.removeAllViews()
+            body.addView(listView, FrameLayout.LayoutParams(m, m))
+            nav.setImageDrawable(Icon(Icon.CLOSE, c.onSurface))
+            nav.contentDescription = "Close"
+            title.text = "Your feedback"
+            fixedChip.visibility = View.GONE
+            hideKeyboard()
+            renderList()
+        }
+
+        private fun hideKeyboard() {
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+            dialog.window?.decorView?.let { imm.hideSoftInputFromWindow(it.windowToken, 0) }
+        }
+
+        fun openThread(id: String) {
+            val t = threads.firstOrNull { it.id == id }
+            if (t == null) {
+                // not in the list yet: wait for the answer; once it is in and still not there, stay on the list
+                wanted = if (loading) id else null
+                if (wanted == null) renderList()
+                return
+            }
+            wanted = null
+            val view = Talk(t.id)
+            talk = view
+            body.removeAllViews()
+            body.addView(view.root, FrameLayout.LayoutParams(m, m))
+            nav.setImageDrawable(Icon(Icon.BACK, c.onSurface))
+            nav.contentDescription = "Back"
+            title.text = t.number?.let { "Feedback #$it" } ?: "Your feedback"
+            fixedChip.visibility = if (t.status == "fixed") View.VISIBLE else View.GONE
+            view.update(t)
+            Seen.mark(activity, t)
+        }
+
+        // ---- the list ----
+
+        private fun renderList() {
+            if (talk != null) return
+            listBox.removeAllViews()
+            if (!loaded) return
+            if (threads.isEmpty()) {
+                listBox.gravity = Gravity.CENTER
+                listBox.addView(ImageView(activity).apply { setImageDrawable(Icon(Icon.CHAT, c.onSurfaceVariant)) }, LinearLayout.LayoutParams(dp(48), dp(48)))
+                listBox.addView(TextView(activity).apply {
+                    text = "No feedback yet. Shake your phone to send some."
+                    setTextColor(c.onSurfaceVariant)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(m, w).apply { setMargins(dp(32), dp(16), dp(32), dp(24)) })
+                val bg = GradientDrawable().apply { setColor(c.primary) }
+                listBox.addView(TextView(activity).apply {
+                    text = "Send feedback"
+                    setTextColor(c.onPrimary)
+                    stylePill(this, bg, c.onPrimary)
+                    setOnClickListener {
+                        dialog.dismiss()
+                        main.post { open(activity) }
+                    }
+                }, LinearLayout.LayoutParams(w, dp(40)))
+                return
+            }
+            listBox.gravity = Gravity.TOP
+            val seen = Seen.all(activity)
+            for (t in threads) listBox.addView(row(t, Seen.unread(t, seen)), LinearLayout.LayoutParams(m, w))
+        }
+
+        /** The report's screenshot, or a mic or note glyph when it has none. */
+        private fun thumb(t: FeedbackWire.Conversation, size: Int): ImageView = ImageView(activity).apply {
+            background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(c.secondaryContainer) }
+            clipToOutline = true
+            val glyph = {
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                val pad = size / 4
+                setPadding(pad, pad, pad, pad)
+                setImageDrawable(Icon(if (t.voiceSeconds != null && t.text.isBlank()) Icon.MIC else Icon.NOTE, c.onSecondaryContainer))
+            }
+            if (t.screenshot) {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                tag = t.id
+                Shots.load(activity.applicationContext, t.id) { b ->
+                    if (tag != t.id) return@load
+                    if (b != null) setImageBitmap(b) else glyph()
+                }
+            } else {
+                glyph()
+            }
+        }
+
+        private fun row(t: FeedbackWire.Conversation, unread: Boolean): View {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(72)
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                background = RippleDrawable(ColorStateList.valueOf(withAlpha(c.onSurface, 0.12f)), null, ColorDrawable(Color.WHITE))
+                isClickable = true
+                setOnClickListener { openThread(t.id) }
+            }
+            row.addView(thumb(t, dp(48)), LinearLayout.LayoutParams(dp(48), dp(48)))
+            val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            top.addView(TextView(activity).apply {
+                text = t.title
+                setTextColor(c.onSurface)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                if (unread) typeface = medium
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, w, 1f))
+            top.addView(TextView(activity).apply {
+                text = Ui.stamp(t.last)
+                setTextColor(if (unread) c.primary else c.onSurfaceVariant)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                isSingleLine = true
+            }, LinearLayout.LayoutParams(w, w).apply { leftMargin = dp(8) })
+            col.addView(top)
+            val bottom = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            val last = t.messages.lastOrNull()
+            val preview = when {
+                last == null -> "No reply yet"
+                last.fromTeam -> last.text
+                else -> "You: ${last.text}"
+            }
+            bottom.addView(TextView(activity).apply {
+                text = preview.replace('\n', ' ')
+                setTextColor(if (unread) c.onSurface else c.onSurfaceVariant)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, w, 1f))
+            if (t.status == "fixed") {
+                bottom.addView(TextView(activity).also { chip(it, "Fixed") }, LinearLayout.LayoutParams(w, w).apply { leftMargin = dp(8) })
+            }
+            if (unread) {
+                bottom.addView(View(activity).apply {
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(c.primary) }
+                }, LinearLayout.LayoutParams(dp(8), dp(8)).apply { leftMargin = dp(8) })
+            }
+            col.addView(bottom, LinearLayout.LayoutParams(m, w).apply { topMargin = dp(2) })
+            row.addView(col, LinearLayout.LayoutParams(0, w, 1f).apply { leftMargin = dp(16) })
+            row.contentDescription = buildString {
+                append(t.title).append(", ").append(Ui.stamp(t.last)).append(". ").append(preview)
+                if (t.status == "fixed") append(". Fixed")
+                if (unread) append(". New reply")
+            }
+            return row
+        }
+
+        // ---- one conversation ----
+
+        private inner class Talk(val id: String) {
+            val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            private val scroll = ScrollView(activity)
+            private val content = LinearLayout(activity)
+            private val error = TextView(activity)
+            private val input = EditText(activity)
+            private val sendBg = GradientDrawable()
+            private val send = TextView(activity)
+            private val pending = ArrayList<View>() // their messages on the way, at the end
+            private var drawn: String? = null
+            private var atBottom = true
+            private val widest = min((activity.resources.displayMetrics.widthPixels * 0.78f).roundToInt(), dp(360))
+
+            init {
+                content.orientation = LinearLayout.VERTICAL
+                content.setPadding(dp(12), dp(8), dp(12), dp(12))
+                scroll.isFillViewport = true
+                scroll.addView(content, FrameLayout.LayoutParams(m, w))
+                scroll.setOnScrollChangeListener { _, _, _, _, _ -> atBottom = !scroll.canScrollVertically(1) }
+                // the keyboard coming up shrinks the list: keep the newest message in sight
+                scroll.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom -> if (bottom != oldBottom && atBottom) toBottom() }
+                root.addView(scroll, LinearLayout.LayoutParams(m, 0, 1f))
+
+                error.setTextColor(c.error)
+                error.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                error.setPadding(dp(16), dp(4), dp(16), 0)
+                error.visibility = View.GONE
+                root.addView(error, LinearLayout.LayoutParams(m, w))
+
+                // bottom: the reply field (grows to 4 lines) and Send
+                val composer = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.BOTTOM
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                }
+                val box = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setStroke(dp(1), c.outline) }
+                input.background = box
+                input.hint = "Reply to the $app team"
+                input.setHintTextColor(c.onSurfaceVariant)
+                input.setTextColor(c.onSurface)
+                input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                input.minHeight = dp(40)
+                input.setPadding(dp(16), dp(8), dp(16), dp(8))
+                input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                input.filters = arrayOf(InputFilter.LengthFilter(2000))
+                input.minLines = 1
+                input.maxLines = 4
+                input.setOnFocusChangeListener { _, focused -> box.setStroke(dp(if (focused) 2 else 1), if (focused) c.primary else c.outline) }
+                input.addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) = refreshSend()
+                })
+                composer.addView(input, LinearLayout.LayoutParams(0, w, 1f))
+                send.text = "Send"
+                stylePill(send, sendBg, c.onPrimary)
+                send.setOnClickListener { send() }
+                composer.addView(send, LinearLayout.LayoutParams(w, dp(40)).apply { leftMargin = dp(8) })
+                root.addView(composer, LinearLayout.LayoutParams(m, w))
+                refreshSend()
+            }
+
+            private fun refreshSend() {
+                val on = input.text.isNotBlank()
+                send.isEnabled = on
+                sendBg.setColor(if (on) c.primary else withAlpha(c.onSurface, 0.12f))
+                send.setTextColor(if (on) c.onPrimary else withAlpha(c.onSurface, 0.38f))
+            }
+
+            private fun toBottom() { scroll.post { scroll.scrollTo(0, content.height) } }
+
+            private fun append(v: View) = content.addView(v, LinearLayout.LayoutParams(m, w))
+
+            /** Draws [t] again when something in it changed; the messages still on their way stay at the end. */
+            fun update(t: FeedbackWire.Conversation) {
+                val sig = t.messages.joinToString("|") { "${it.id}@${it.at}" } + "#" + t.status
+                if (sig == drawn) return
+                val first = drawn == null
+                drawn = sig
+                content.removeAllViews()
+                append(report(t))
+                for (msg in t.messages) append(message(msg))
+                for (p in pending) append(p)
+                if (first || atBottom) toBottom()
+            }
+
+            private fun bubble(mine: Boolean): LinearLayout = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                val r = dp(18).toFloat()
+                val tail = dp(4).toFloat()
+                background = GradientDrawable().apply {
+                    setColor(if (mine) c.primaryContainer else c.surfaceContainer)
+                    // top-left, top-right, bottom-right, bottom-left: the small corner points at who said it
+                    cornerRadii = if (mine) floatArrayOf(r, r, r, r, tail, tail, r, r) else floatArrayOf(r, r, r, r, r, r, tail, tail)
+                }
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+            }
+
+            private fun said(text: String, mine: Boolean) = TextView(activity).apply {
+                this.text = text
+                setTextColor(if (mine) c.onPrimaryContainer else c.onSurface)
+                setLinkTextColor(if (mine) c.onPrimaryContainer else c.primary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                maxWidth = widest - dp(28)
+                autoLinkMask = Linkify.WEB_URLS
+                setTextIsSelectable(true)
+            }
+
+            private fun small(text: String) = TextView(activity).apply {
+                this.text = text
+                setTextColor(c.onSurfaceVariant)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            }
+
+            /** A bubble on its side, with a label over it and a line under it. */
+            private fun line(mine: Boolean, label: String?, bubble: View, meta: String): LinearLayout = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = if (mine) Gravity.END else Gravity.START
+                setPadding(0, dp(6), 0, dp(6))
+                if (label != null) addView(small(label), LinearLayout.LayoutParams(w, w).apply { setMargins(dp(12), 0, dp(12), dp(4)) })
+                addView(bubble, LinearLayout.LayoutParams(w, w))
+                addView(small(meta), LinearLayout.LayoutParams(w, w).apply { setMargins(dp(12), dp(4), dp(12), 0) })
+            }
+
+            /** Their original report, as their own first bubble. */
+            private fun report(t: FeedbackWire.Conversation): View {
+                val b = bubble(true)
+                if (t.screenshot) {
+                    val shotW = min(dp(200), widest - dp(28))
+                    val image = ImageView(activity).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(withAlpha(c.onPrimaryContainer, 0.08f)) }
+                        clipToOutline = true
+                        contentDescription = "Your screenshot. Tap to see it whole."
+                        isClickable = true
+                        setOnClickListener { viewShot(activity, t.id) }
+                    }
+                    b.addView(image, LinearLayout.LayoutParams(shotW, dp(260)))
+                    Shots.load(activity.applicationContext, t.id) { bmp ->
+                        if (bmp == null) { image.visibility = View.GONE; return@load }
+                        image.setImageBitmap(bmp)
+                        val h = (shotW.toFloat() * bmp.height / bmp.width).roundToInt().coerceIn(dp(120), dp(360))
+                        image.layoutParams = image.layoutParams.apply { height = h }
+                    }
+                }
+                val text = t.text.trim()
+                if (text.isNotEmpty()) b.addView(said(text, true), LinearLayout.LayoutParams(w, w).apply { if (t.screenshot) topMargin = dp(8) })
+                t.voiceSeconds?.let { s ->
+                    b.addView(TextView(activity).apply {
+                        this.text = FeedbackWire.voiceLabel(s)
+                        setTextColor(c.onPrimaryContainer)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        typeface = medium
+                        val d = Icon(Icon.MIC, c.onPrimaryContainer).apply { setBounds(0, 0, dp(16), dp(16)) }
+                        setCompoundDrawables(d, null, null, null)
+                        compoundDrawablePadding = dp(6)
+                        gravity = Gravity.CENTER_VERTICAL
+                    }, LinearLayout.LayoutParams(w, w).apply { if (t.screenshot || text.isNotEmpty()) topMargin = dp(8) })
+                    t.transcript?.let { tr ->
+                        b.addView(TextView(activity).apply {
+                            this.text = tr
+                            setTextColor(withAlpha(c.onPrimaryContainer, 0.75f))
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                            maxWidth = widest - dp(28)
+                        }, LinearLayout.LayoutParams(w, w).apply { topMargin = dp(4) })
+                    }
+                }
+                if (b.childCount == 0) b.addView(said("Feedback", true))
+                return line(true, null, b, "Sent ${Ui.stamp(t.at)}")
+            }
+
+            private fun message(msg: FeedbackWire.Message, meta: String = Ui.stamp(msg.at)): View {
+                val mine = !msg.fromTeam
+                val b = bubble(mine)
+                b.addView(said(msg.text, mine))
+                val link = msg.installLink
+                if (!mine && link != null) {
+                    val bg = GradientDrawable().apply { setColor(c.primary) }
+                    b.addView(TextView(activity).apply {
+                        this.text = "Install test build"
+                        setTextColor(c.onPrimary)
+                        stylePill(this, bg, c.onPrimary)
+                        setOnClickListener { Ui.openLink(activity, link) }
+                    }, LinearLayout.LayoutParams(w, dp(40)).apply { topMargin = dp(10) })
+                }
+                return line(mine, if (mine) null else "$app team", b, meta)
+            }
+
+            private fun send() {
+                val text = input.text.toString().trim()
+                if (text.isEmpty()) return
+                val url = base() ?: return
+                val ctx = activity.applicationContext
+                input.setText("")
+                error.visibility = View.GONE
+                // shown at once as "Sending…", replaced by the server's copy
+                val shown = message(FeedbackWire.Message("", false, text, System.currentTimeMillis(), null), meta = "Sending…")
+                pending.add(shown)
+                append(shown)
+                atBottom = true
+                toBottom()
+                chatIo.execute {
+                    var sent: FeedbackWire.Message? = null
+                    var err: String? = null
+                    try {
+                        val body = FeedbackWire.messageBody(token(ctx), text).toString()
+                        val (code, answer) = http("POST", "$url/threads/${URLEncoder.encode(id, "UTF-8")}/messages", body)
+                        when {
+                            code in 200..299 -> sent = FeedbackWire.parseSent(answer) ?: FeedbackWire.Message("", false, text, System.currentTimeMillis(), null)
+                            code == 429 -> err = "You are sending a lot. Try again in a minute."
+                            code == 404 -> err = "This conversation is no longer there."
+                            code == 400 -> err = FeedbackWire.errorText(answer) ?: "Could not send this message."
+                            else -> { Log.w(TAG, "reply: HTTP $code"); err = "Could not send. Try again." }
+                        }
+                    } catch (e: IOException) {
+                        err = "No connection. Your message was not sent."
+                    }
+                    main.post { sent(shown, text, sent, err) }
+                }
+            }
+
+            private fun sent(shown: View, text: String, msg: FeedbackWire.Message?, err: String?) {
+                pending.remove(shown)
+                content.removeView(shown)
+                if (msg != null) {
+                    threads = threads.map { if (it.id == id) it.with(msg) else it }.sortedByDescending { it.last }
+                    knownThreads = threads
+                    if (talk === this) threads.firstOrNull { it.id == id }?.let { update(it) }
+                    return
+                }
+                // keep what they wrote, and say why it did not go
+                if (input.text.isBlank()) { input.setText(text); input.setSelection(input.text.length) }
+                error.text = err ?: "Could not send. Try again."
+                error.visibility = View.VISIBLE
+            }
         }
     }
 
@@ -1147,7 +1983,7 @@ object AppDevFeedback {
         }
     }
 
-    /** Feedback id -> when it was made, for the last 50 sent: lets a reply say "to your feedback from Tuesday". */
+    /** Feedback id -> when it was made, for the last 50 sent: tells the sheet this install has sent feedback before. */
     @Synchronized
     private fun rememberSent(c: Context, id: String, at: Long) {
         val p = prefs(c)
@@ -1158,28 +1994,42 @@ object AppDevFeedback {
         p.edit().putString("sent", map.toString()).apply()
     }
 
-    private fun sentAt(c: Context, id: String?): Long? {
-        if (id == null) return null
-        val map = try { JSONObject(prefs(c).getString("sent", "{}") ?: "{}") } catch (e: org.json.JSONException) { return null }
-        return map.optLong(id, 0L).takeIf { it > 0L }
+    /** Whether this install has sent feedback (or has conversations): the sheet then offers "Your feedback". */
+    private fun hasSent(c: Context): Boolean {
+        val p = prefs(c)
+        if (p.getBoolean("threads", false)) return true
+        return try { JSONObject(p.getString("sent", "{}") ?: "{}").length() > 0 } catch (e: org.json.JSONException) { false }
     }
 
+    /** New replies: announced once, in the banner; the open chat shows them itself. */
     private fun showReplies(queue: List<FeedbackWire.Reply>) {
-        if (replyShowing || showing) return
+        if (showing) return // the sheet is open: they are announced after it closes
         val activity = resumed() ?: return
         val p = prefs(activity)
         val seen = p.getLong("replyAt", 0L)
-        val reply = queue.firstOrNull { it.at > seen } ?: return
-        val rest = queue.filter { it.at > reply.at }
-        val shown = Ui.reply(activity, reply, sentAt(activity, reply.feedback)) {
-            replyShowing = false
-            if (rest.isNotEmpty()) main.post { showReplies(rest) }
-        }
-        if (shown) {
-            replyShowing = true
-            p.edit().putLong("replyAt", reply.at).apply()
-        } else {
+        val fresh = queue.filter { it.at > seen }
+        if (fresh.isEmpty()) return
+        val open = chat?.takeIf { it.alive() }
+        if (open != null) {
+            open.refresh()
+        } else if (!Banner.show(activity, fresh)) {
             Log.w(TAG, "could not show a reply")
+            return
+        }
+        p.edit().putLong("replyAt", fresh.maxOf { it.at }).apply()
+    }
+
+    private fun fetchImage(url: String): Pair<Int, ByteArray?> {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 30_000
+            conn.readTimeout = 30_000
+            conn.setRequestProperty("Accept", "image/jpeg, image/png")
+            val code = conn.responseCode
+            if (code != 200) return code to null
+            return code to conn.inputStream.use { it.readBytes() }
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -1280,6 +2130,30 @@ internal object FeedbackWire {
 
     class Reply(val id: String, val feedback: String?, val number: Int?, val text: String, val at: Long, val installLink: String?)
 
+    /** One message after a report: [fromTeam] the makers' reply, else the person's own. */
+    class Message(val id: String, val fromTeam: Boolean, val text: String, val at: Long, val installLink: String?)
+
+    /** One report and what came after it, oldest first. */
+    class Conversation(
+        val id: String, val number: Int?, val at: Long, val text: String, val marked: Boolean, val screenshot: Boolean,
+        val voiceSeconds: Double?, val transcript: String?, val status: String, val last: Long, val messages: List<Message>,
+    ) {
+        val lastTeamAt: Long? get() = messages.filter { it.fromTeam }.maxOfOrNull { it.at }
+
+        /** The first line of their note, else "Voice note 0:08", else "Screenshot". */
+        val title: String get() =
+            text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                ?: voiceSeconds?.let { voiceLabel(it) }
+                ?: if (screenshot) "Screenshot" else "Feedback"
+
+        fun with(m: Message) = if (m.id.isNotEmpty() && messages.any { it.id == m.id }) this else Conversation(id, number, at, text, marked, screenshot, voiceSeconds, transcript, status, max(last, m.at), messages + m)
+    }
+
+    fun voiceLabel(seconds: Double): String {
+        val s = seconds.toLong().coerceAtLeast(1L)
+        return "Voice note ${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+    }
+
     fun outcome(code: Int): Outcome = when {
         code in 200..299 -> Outcome.SENT
         code == 429 || code >= 500 -> Outcome.RETRY
@@ -1320,13 +2194,61 @@ internal object FeedbackWire {
             val text = str(r, "text") ?: continue
             val at = r.optLong("at", 0L)
             if (at <= 0L) continue
-            val build = r.optJSONObject("build")
-            val platform = build?.let { str(it, "platform") }
-            val link = build?.let { str(it, "link") }?.takeIf { platform == null || platform == "android" }
-            out.add(Reply(str(r, "id") ?: "", str(r, "feedback"), if (r.isNull("number")) null else r.optInt("number"), text, at, link))
+            out.add(Reply(str(r, "id") ?: "", str(r, "feedback"), if (r.isNull("number")) null else r.optInt("number"), text, at, installLink(r)))
         }
         return out
     }
+
+    /** A test build's link, when it is for Android or for no platform in particular. */
+    private fun installLink(o: JSONObject): String? {
+        val build = o.optJSONObject("build") ?: return null
+        val platform = str(build, "platform")
+        return str(build, "link")?.takeIf { platform == null || platform == "android" }
+    }
+
+    fun parseMessage(o: JSONObject): Message? {
+        val text = str(o, "text") ?: return null
+        val at = o.optLong("at", 0L)
+        if (at <= 0L) return null
+        return Message(str(o, "id") ?: "", str(o, "from") == "team", text, at, installLink(o))
+    }
+
+    /** GET /threads: newest activity first. */
+    fun parseThreads(json: String): List<Conversation> {
+        val arr = JSONObject(json).optJSONArray("threads") ?: return emptyList()
+        val out = ArrayList<Conversation>()
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            val id = str(t, "id") ?: continue
+            val messages = ArrayList<Message>()
+            t.optJSONArray("messages")?.let { ms -> for (j in 0 until ms.length()) ms.optJSONObject(j)?.let { parseMessage(it) }?.let { messages.add(it) } }
+            val at = t.optLong("at", 0L)
+            out.add(Conversation(
+                id = id,
+                number = if (t.isNull("number")) null else t.optInt("number"),
+                at = at,
+                text = str(t, "text") ?: "",
+                marked = t.optBoolean("marked", false),
+                screenshot = t.optBoolean("screenshot", false),
+                voiceSeconds = if (t.isNull("voiceSeconds")) null else t.optDouble("voiceSeconds").takeIf { !it.isNaN() && it > 0.0 },
+                transcript = str(t, "transcript"),
+                status = str(t, "status") ?: "new",
+                last = max(t.optLong("last", at), messages.maxOfOrNull { it.at } ?: 0L),
+                messages = messages.sortedBy { it.at },
+            ))
+        }
+        return out.sortedByDescending { it.last }
+    }
+
+    /** POST /threads/{id}/messages answers {"message": {...}}. */
+    fun parseSent(json: String): Message? =
+        try { JSONObject(json).optJSONObject("message")?.let { parseMessage(it) } } catch (e: org.json.JSONException) { null }
+
+    fun messageBody(token: String, text: String): JSONObject = JSONObject().put("token", token).put("text", text.take(2000))
+
+    /** The server's reason for a 400, when it gives one. */
+    fun errorText(json: String): String? =
+        try { JSONObject(json).let { str(it, "error") ?: str(it, "message") } } catch (e: org.json.JSONException) { null }
 
     fun isEmulator(fingerprint: String?, hardware: String?, product: String?): Boolean {
         val fp = fingerprint ?: ""

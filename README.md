@@ -2,7 +2,7 @@
 
 In-app feedback for iPhone and Android apps. People shake the phone (or tap your "Send feedback" button), draw on a
 screenshot of the screen they are on, type a note or **record a voice note**, and send. Replies come back inside the
-app. No account, login or contact details needed from them.
+app as a small chat ("Your feedback"), where they can answer back. No account, login or contact details needed from them.
 
 - **iOS** — [`ios/AppDevFeedback.swift`](ios/AppDevFeedback.swift): one Swift file, UIKit or SwiftUI, iOS 15+, Swift 6 clean, no dependencies. [README](ios/README.md)
 - **Android** — [`android/AppDevFeedback.kt`](android/AppDevFeedback.kt): one Kotlin file, Views or Compose, minSdk 24, no dependencies. [README](android/README.md)
