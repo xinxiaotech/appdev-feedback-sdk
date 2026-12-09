@@ -4,6 +4,9 @@
 // where people read them, answer back, and install a TestFlight build when a reply carries one.
 // A reply can also carry a fix to try now (a Match JSX patch: JS bundles for some screens). The SDK downloads it and
 // checks every bundle's SHA-256; the app loads it through AppDevFeedback.onPatch and drops it in onPatchRevert.
+// The makers can also push Match screens to chosen people (AppDev's match_push: by their report, by who they are in the
+// app, AppDevFeedback.identify, or by build): the SDK asks for its pushes when the app comes to the front, and applies
+// them through the same onPatch handler, at once or after asking ("Try it"), and says how it went.
 //
 // Drop this one file into the app target (iOS 15+, UIKit; works in SwiftUI apps), then once at launch:
 //     AppDevFeedback.start(key: "fb_...")
@@ -64,6 +67,7 @@ public enum AppDevFeedback {
         guard started, !presenting, conversationsNav?.presentingViewController == nil, let window = keyWindow(),
               let top = presenter(from: window.rootViewController) else { return }
         let shot = screenshot(of: window)           // before presenting anything
+        willShow()
         let device = deviceInfo(window: window, view: viewName(top))
         presenting = true
         let sheet = FeedbackViewController(image: shot, device: device, askContact: askContact, voice: voiceAvailable) { result in
@@ -85,13 +89,16 @@ public enum AppDevFeedback {
     public static var onPatch: (@MainActor (AppDevFeedbackPatch) -> Bool)?
     /// Go back to the app's own bundles for this patch id ("Go back", or before another fix is tried). Main thread.
     public static var onPatchRevert: (@MainActor (String) -> Void)?
-    /// The patch id the person is trying now, or nil. Kept across launches (the app keeps its own override too).
     public static var activePatch: String? { UserDefaults.standard.string(forKey: activePatchKey) }
+    public static var reportTransform: @MainActor (Data) -> Data = { $0 }
+    /// Runs as the sheet opens, before it covers the app: whatever names the screen being reported
+    /// (Match's live reload) takes its snapshot here, since the screens below disappear once it is up.
+    public static var willShow: @MainActor () -> Void = {}
 
     // MARK: State
 
     static var key = ""
-    static var server = URL(string: "https://appdev.agent4.xyz")!
+    public static var server = URL(string: "https://appdev.agent4.xyz")!
     static var started = false
     static var startedAt = Date()
     static var presenting = false
@@ -185,6 +192,7 @@ public enum AppDevFeedback {
 
     static func becameActive() {
         flushOutbox()
+        fetchPushes()
         if let last = lastFetch, Date().timeIntervalSince(last) < 10 { presentNextReply(); return }
         fetchReplies()
     }
@@ -203,8 +211,9 @@ public enum AppDevFeedback {
                             screenshot: jpeg?.base64EncodedString(), marked: marked,
                             contact: contact, at: nowMs(), device: device,
                             voice: voice?.base64EncodedString(),
-                            voiceSeconds: voice == nil ? nil : voiceSeconds.map { ($0 * 10).rounded() / 10 })
-        guard let body = try? JSONEncoder().encode(report) else { return }
+                            voiceSeconds: voice == nil ? nil : voiceSeconds.map { ($0 * 10).rounded() / 10 },
+                            activePatch: activePatch)
+        guard let body = (try? JSONEncoder().encode(report)).map({ reportTransform($0) }) else { return }
         let name = "\(report.at)-\(UUID().uuidString.prefix(8)).json"
         let file = outboxDir()?.appendingPathComponent(name)
         if let file { try? body.write(to: file, options: .atomic) }
@@ -554,6 +563,10 @@ public enum AppDevFeedback {
         guard let id = activePatch else { return }
         setActivePatch(nil, thread: nil)
         onPatchRevert?(id)
+        if let push = activePush {
+            UserDefaults.standard.removeObject(forKey: activePushKey)
+            sendPushState(push, "reverted")
+        }
     }
 
     /// The manifest, then each bundle; every bundle must be for one of the patch's screens and match its SHA-256.
@@ -715,6 +728,140 @@ extension UIWindow {
     }
 }
 
+// MARK: - Pushes: Match screens the makers send to this person (GET /feedback/v1/{key}/pushes)
+
+extension AppDevFeedback {
+    /// Who is using the app, as the app knows them (an account id or an email; nil when signed out). It lets the
+    /// makers send an update to that person (AppDev's match_push "users"). Kept across launches; never shown to anyone
+    /// but the app's makers.
+    public static func identify(_ user: String?) {
+        let clean = user?.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(clean?.isEmpty == false ? String(clean!.prefix(120)) : nil, forKey: userKey)
+        lastPushFetch = nil
+        fetchPushes()
+    }
+
+    /// The push (px_…) whose screens the app is running now, or nil.
+    public static var activePush: String? { UserDefaults.standard.string(forKey: activePushKey) }
+
+    /// Go back to the app's own screens (a fix being tried, or a pushed update). Safe to call when there is none.
+    public static func goBack() { revertPatch() }
+
+    static let userKey = "appdev.feedback.user"
+    static let activePushKey = "appdev.feedback.activePush"
+    static let handledPushesKey = "appdev.feedback.handledPushes"
+    static var user: String? { UserDefaults.standard.string(forKey: userKey) }
+    static var pushFetching = false
+    static var lastPushFetch: Date?
+    static var handledPushes: [String: Double] {
+        get { (UserDefaults.standard.dictionary(forKey: handledPushesKey) as? [String: Double]) ?? [:] }
+        set {
+            var v = newValue
+            while v.count > 100, let oldest = v.min(by: { $0.value < $1.value }) { v[oldest.key] = nil }
+            UserDefaults.standard.set(v, forKey: handledPushesKey)
+        }
+    }
+
+    /// At most once a minute, when the app comes to the front: this install's pushes, and the ones taken back.
+    static func fetchPushes() {
+        guard started, !pushFetching, !key.isEmpty else { return }
+        if let last = lastPushFetch, Date().timeIntervalSince(last) < 60 { return }
+        let info = Bundle.main.infoDictionary
+        var comps = URLComponents(url: feedbackURL.appendingPathComponent("pushes"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "token", value: token), URLQueryItem(name: "platform", value: "ios"),
+                             URLQueryItem(name: "build", value: info?["CFBundleVersion"] as? String),
+                             URLQueryItem(name: "version", value: info?["CFBundleShortVersionString"] as? String)]
+            + (user.map { [URLQueryItem(name: "user", value: $0)] } ?? [])
+        guard let url = comps?.url else { return }
+        pushFetching = true
+        lastPushFetch = Date()
+        Task {
+            defer { AppDevFeedback.pushFetching = false }
+            guard let result = try? await session.data(for: URLRequest(url: url, timeoutInterval: 30)),
+                  (result.1 as? HTTPURLResponse)?.statusCode == 200,
+                  let list = try? JSONDecoder().decode(PushList.self, from: result.0) else { return }
+            // taken back (revoked or expired): the app's own screens again
+            if let active = activePush, list.revoked.contains(active) { revertPatch() }
+            // one at a time: the newest this install has not answered
+            guard !presenting, let push = list.pushes.filter({ handledPushes[$0.id] == nil && $0.id != activePush }).max(by: { $0.at < $1.at }) else { return }
+            handlePush(push)
+        }
+    }
+
+    static func handlePush(_ push: PushItem) {
+        guard onPatch != nil else {
+            handledPushes[push.id] = Double(nowMs())
+            sendPushState(push.id, "unsupported")
+            return
+        }
+        sendPushState(push.id, "delivered")
+        if push.mode == "apply" {
+            Task {
+                if let error = await applyPush(push) { banner(.failed, title: "Couldn\u{2019}t update", subtitle: error); return }
+                offerGoBack(push, title: "\(appName) updated for you")
+            }
+            return
+        }
+        guard let window = keyWindow(), let top = presenter(from: window.rootViewController) else { return }   // asked again next time
+        handledPushes[push.id] = Double(nowMs())
+        let alert = UIAlertController(title: "\(appName) has an update for you", message: push.note, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Not now", style: .cancel) { _ in
+            Task { @MainActor in sendPushState(push.id, "declined") }
+        })
+        alert.addAction(UIAlertAction(title: "Try it", style: .default) { _ in
+            Task { @MainActor in
+                if let error = await applyPush(push) { banner(.failed, title: "Couldn\u{2019}t update", subtitle: error) }
+                else { banner(.sent, title: "You\u{2019}re trying the update", subtitle: "Shake to tell \(appName) how it is.") }
+            }
+        })
+        top.present(alert, animated: true)
+    }
+
+    /// After an update went in by itself: say so, with a way back.
+    static func offerGoBack(_ push: PushItem, title: String) {
+        guard let window = keyWindow(), let top = presenter(from: window.rootViewController) else { return }
+        let alert = UIAlertController(title: title, message: push.note, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Go back", style: .destructive) { _ in Task { @MainActor in revertPatch() } })
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        alert.preferredAction = alert.actions.last
+        top.present(alert, animated: true)
+    }
+
+    /// Download, check and hand the push's patch to the app; nil when it took it, else why not.
+    static func applyPush(_ push: PushItem) async -> String? {
+        handledPushes[push.id] = Double(nowMs())
+        guard !patchInFlight else { return "Another update is loading" }
+        patchInFlight = true
+        defer { patchInFlight = false }
+        let result = await fetchPatch(push.patch, session: session, allowHTTP: server.scheme?.lowercased() == "http")
+        let patch: AppDevFeedbackPatch
+        switch result {
+        case .failure(let failure): sendPushState(push.id, "failed", error: failure.message); return failure.message
+        case .success(let p): patch = p
+        }
+        guard let handler = onPatch else { sendPushState(push.id, "unsupported"); return "This app cannot take updates this way" }
+        if activePatch != nil { revertPatch() }
+        guard handler(patch) else { sendPushState(push.id, "failed", error: PatchFailure.load.message); return PatchFailure.load.message }
+        setActivePatch(patch.id, thread: nil)
+        UserDefaults.standard.set(push.id, forKey: activePushKey)
+        sendPushState(push.id, "applied")
+        return nil
+    }
+
+    static func sendPushState(_ id: String, _ state: String, error: String? = nil) {
+        var req = URLRequest(url: feedbackURL.appendingPathComponent("pushes").appendingPathComponent(id).appendingPathComponent("state"), timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(PushState(token: token, state: state, error: error))
+        Task { _ = try? await session.data(for: req) }
+    }
+}
+
+struct PushList: Decodable { var pushes: [PushItem]; var revoked: [String] }
+/// A push: a patch for some screens, and whether to ask first ("offer") or put it in at once ("apply").
+struct PushItem: Decodable { var id: String; var mode: String; var note: String; var at: Double; var expires: Double?; var patch: PatchRef }
+struct PushState: Encodable { var token: String; var state: String; var error: String? }
+
 // MARK: - Wire format (POST /feedback/v1/{key}, GET /feedback/v1/{key}/replies, …/threads, …/threads/{id}/messages)
 
 struct Report: Encodable {
@@ -727,8 +874,9 @@ struct Report: Encodable {
     var device: Device
     var voice: String?          // base64 .m4a (AAC-LC, mono, 22.05 kHz, 32 kbps), at most 120 s
     var voiceSeconds: Double?
+    var activePatch: String?    // the Match patch (mp_…) being tried when the report was made
 
-    enum CodingKeys: String, CodingKey { case token, text, screenshot, marked, contact, at, device, voice, voiceSeconds }
+    enum CodingKeys: String, CodingKey { case token, text, screenshot, marked, contact, at, device, voice, voiceSeconds, activePatch }
     func encode(to encoder: Encoder) throws {   // nil is sent as null, not left out
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(token, forKey: .token)
@@ -740,6 +888,7 @@ struct Report: Encodable {
         try c.encode(device, forKey: .device)
         try c.encode(voice, forKey: .voice)
         try c.encode(voiceSeconds, forKey: .voiceSeconds)
+        try c.encodeIfPresent(activePatch, forKey: .activePatch)
     }
 }
 
@@ -2030,7 +2179,7 @@ final class ThreadCell: UITableViewCell {
 }
 
 /// A one-line label with room around the text (the "Fixed" tag).
-final class PaddedLabel: UILabel {
+private final class PaddedLabel: UILabel {
     var insets = UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)
     override func drawText(in rect: CGRect) { super.drawText(in: rect.inset(by: insets)) }
     override var intrinsicContentSize: CGSize {

@@ -6,6 +6,10 @@
 //   AppDevFeedback.start(application, key = "fb_...")
 //   AppDevFeedback.showConversations(activity)   // the person's feedback and the makers' replies
 //   AppDevFeedback.onPatch = { patch -> myBundleStore.tryOverride(patch) }   // optional: "Try the fix"
+//   AppDevFeedback.identify(user)   // optional: lets the makers send updates (Match pushes) to this person
+//
+// With onPatch set, the makers can also push Match screens to chosen people (AppDev's match_push): the SDK asks for
+// them when the app comes to the front and applies them like a fix, at once or after asking ("Try it").
 //
 // Shake detection follows the idea of Square's seismic (sustained acceleration over a short
 // window, not a single spike); capture follows the PixelCopy-with-draw-fallback approach used by
@@ -159,6 +163,33 @@ object AppDevFeedback {
         private set
     @Volatile private var activePatchThread: String? = null
 
+    /**
+     * The push (px_…) whose screens the app runs now, or null: Match screens the makers sent to this person
+     * (AppDev's match_push), applied through [onPatch] like a fix.
+     */
+    @JvmStatic @Volatile var activePush: String? = null
+        private set
+
+    /**
+     * Who is using the app, as the app knows them (an account id or an email; null when signed out). It lets the
+     * makers send an update to that person (match_push "users"). Kept across launches.
+     */
+    @JvmStatic
+    fun identify(user: String?) {
+        val c = app ?: return
+        val clean = user?.trim()?.take(120)?.takeIf { it.isNotEmpty() }
+        prefs(c).edit().apply { if (clean == null) remove("user") else putString("user", clean) }.apply()
+        lastPushFetch = 0L
+        fetchPushes()
+    }
+
+    /** Go back to the app's own screens (a fix being tried, or a pushed update). Safe to call when there is none. Main thread. */
+    @JvmStatic
+    fun goBack() {
+        val c = app ?: return
+        activePatch?.let { revertPatch(c, it) }
+    }
+
     /** Open the feedback screen when the phone is shaken. */
     @JvmStatic var shakeEnabled: Boolean = true
         set(value) {
@@ -168,7 +199,12 @@ object AppDevFeedback {
 
     @Volatile private var app: Application? = null
     @Volatile private var key: String? = null
-    @Volatile private var server: String = DEFAULT_SERVER
+    /** Where reports go. A debug build may point it at a local dev server (MatchDevLiveReload.onServerChange). */
+    @JvmStatic @Volatile var server: String = DEFAULT_SERVER
+        set(value) { field = value.trim().trimEnd('/') }
+
+    /** Rewrites each report's JSON just before it is queued, e.g. to attach the Match screen on show. Off the main thread. */
+    @JvmStatic @Volatile var reportTransform: (JSONObject) -> JSONObject = { it }
     private var current: WeakReference<Activity>? = null
     private var isResumed = false
     private var showing = false
@@ -197,6 +233,7 @@ object AppDevFeedback {
         }
         flushOutbox()
         fetchReplies()
+        fetchPushes()
     }
 
     /**
@@ -236,6 +273,7 @@ object AppDevFeedback {
             if (shakeEnabled) Shake.register(activity)
             flushOutbox()
             fetchReplies()
+            fetchPushes()
             schedulePoll()
             chat?.refresh()
         }
@@ -369,7 +407,9 @@ object AppDevFeedback {
                 f.delete()
                 bytes?.takeIf { FeedbackWire.isM4a(it) }?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
             }
-            val body = FeedbackWire.feedbackBody(token(ctx), note, jpeg, marked, who, at, device, audio, voiceSeconds).toString()
+            val raw = FeedbackWire.feedbackBody(token(ctx), note, jpeg, marked, who, at, device, audio, voiceSeconds)
+            activePatch?.let { raw.put("activePatch", it) }
+            val body = (try { reportTransform(raw) } catch (e: RuntimeException) { Log.w(TAG, "reportTransform threw ${e.javaClass.simpleName}"); raw }).toString()
             val box = FeedbackWire.Outbox(outboxDir(ctx))
             val file = try { box.put(body, at) } catch (e: IOException) { null }
             val outcome = post(ctx, body, at)
@@ -2162,13 +2202,15 @@ object AppDevFeedback {
         val saved = try { JSONObject(prefs(c).getString("patch", null) ?: return) } catch (e: org.json.JSONException) { return }
         activePatch = saved.optString("id").takeIf { it.isNotEmpty() }
         activePatchThread = saved.optString("thread").takeIf { it.isNotEmpty() }
+        activePush = saved.optString("push").takeIf { it.isNotEmpty() }
     }
 
-    private fun setActivePatch(c: Context, id: String?, thread: String?) {
+    private fun setActivePatch(c: Context, id: String?, thread: String?, push: String? = null) {
         activePatch = id
         activePatchThread = if (id == null) null else thread
+        activePush = if (id == null) null else push
         val e = prefs(c).edit()
-        if (id == null) e.remove("patch") else e.putString("patch", JSONObject().put("id", id).put("thread", thread ?: JSONObject.NULL).toString())
+        if (id == null) e.remove("patch") else e.putString("patch", JSONObject().put("id", id).put("thread", thread ?: JSONObject.NULL).put("push", push ?: JSONObject.NULL).toString())
         e.apply()
     }
 
@@ -2220,9 +2262,126 @@ object AppDevFeedback {
     /** "Go back": the app returns to its own bundles. Main thread. */
     private fun revertPatch(c: Context, id: String) {
         try { onPatchRevert?.invoke(id) } catch (e: RuntimeException) { Log.w(TAG, "onPatchRevert threw ${e.javaClass.simpleName}") }
+        val push = if (activePatch == id) activePush else null
         if (activePatch == id) setActivePatch(c, null, null)
         patchTried.remove(id)
+        push?.let { sendPushState(c, it, "reverted") }
     }
+
+    // ---- pushes: Match screens the makers send to this person (GET …/pushes) ---------------------
+
+    @Volatile private var lastPushFetch = 0L
+    private val pushFetching = AtomicBoolean(false)
+
+    /** At most once a minute, when the app comes to the front: this install's pushes, and the ones taken back. */
+    private fun fetchPushes() {
+        val c = app ?: return
+        val url = base() ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (lastPushFetch != 0L && now - lastPushFetch < 60_000L) return
+        if (!pushFetching.compareAndSet(false, true)) return
+        lastPushFetch = now
+        chatIo.execute {
+            try {
+                val (version, build) = versionOf(c)
+                val user = prefs(c).getString("user", null)
+                val q = "token=${token(c)}&platform=android&build=${enc(build)}&version=${enc(version)}" + (user?.let { "&user=${enc(it)}" } ?: "")
+                val (code, text) = http("GET", "$url/pushes?$q")
+                if (code != 200) { Log.w(TAG, "pushes: HTTP $code"); return@execute }
+                val (pushes, revoked) = FeedbackWire.parsePushes(text)
+                main.post {
+                    activePush?.takeIf { it in revoked }?.let { activePatch?.let { p -> revertPatch(c, p) } }
+                    val handled = handledPushes(c)
+                    pushes.filter { it.id !in handled && it.id != activePush }.maxByOrNull { it.at }?.let { handlePush(c, it) }
+                }
+            } catch (e: IOException) {
+                Log.w(TAG, "pushes: ${e.javaClass.simpleName}")
+            } catch (e: org.json.JSONException) {
+                Log.w(TAG, "pushes: bad JSON")
+            } finally {
+                pushFetching.set(false)
+            }
+        }
+    }
+
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    private fun versionOf(c: Context): Pair<String, String> {
+        val info = try { @Suppress("DEPRECATION") c.packageManager.getPackageInfo(c.packageName, 0) } catch (e: PackageManager.NameNotFoundException) { null }
+        val code: Long = when { info == null -> 0L; Build.VERSION.SDK_INT >= 28 -> info.longVersionCode; else -> @Suppress("DEPRECATION") info.versionCode.toLong() }
+        return (info?.versionName ?: "") to code.toString()
+    }
+
+    private fun handledPushes(c: Context): Set<String> =
+        try { JSONObject(prefs(c).getString("pushes", "{}") ?: "{}").keys().asSequence().toSet() } catch (e: org.json.JSONException) { emptySet() }
+
+    @Synchronized
+    private fun markHandled(c: Context, id: String) {
+        val p = prefs(c)
+        val map = try { JSONObject(p.getString("pushes", "{}") ?: "{}") } catch (e: org.json.JSONException) { JSONObject() }
+        map.put(id, System.currentTimeMillis())
+        val keys = map.keys().asSequence().toList()
+        if (keys.size > 100) keys.sortedBy { map.optLong(it) }.take(keys.size - 100).forEach { map.remove(it) }
+        p.edit().putString("pushes", map.toString()).apply()
+    }
+
+    /** A push this install has not answered: put in at once ("apply") or asked first ("offer"). Main thread. */
+    private fun handlePush(c: Context, push: FeedbackWire.Push) {
+        if (onPatch == null) { markHandled(c, push.id); sendPushState(c, push.id, "unsupported"); return }
+        val activity = resumed() ?: return // asked again the next time the app comes to the front
+        if (showing) return
+        sendPushState(c, push.id, "delivered")
+        markHandled(c, push.id)
+        val name = appName(activity)
+        if (push.mode == "apply") {
+            loadPush(c, push) { err ->
+                val a = resumed() ?: return@loadPush
+                if (err != null) { Toast.makeText(a, "Couldn’t update: $err", Toast.LENGTH_LONG).show(); return@loadPush }
+                AlertDialog.Builder(a).setTitle("$name updated for you").setMessage(push.note)
+                    .setNegativeButton("Go back") { _, _ -> goBack() }
+                    .setPositiveButton("OK", null).show()
+            }
+            return
+        }
+        AlertDialog.Builder(activity).setTitle("$name has an update for you").setMessage(push.note)
+            .setNegativeButton("Not now") { _, _ -> sendPushState(c, push.id, "declined") }
+            .setPositiveButton("Try it") { _, _ ->
+                loadPush(c, push) { err ->
+                    val a = resumed() ?: return@loadPush
+                    Toast.makeText(a, if (err != null) "Couldn’t update: $err" else "You’re trying the update. Shake to tell $name how it is.", Toast.LENGTH_LONG).show()
+                }
+            }.show()
+    }
+
+    /** Fetch and check the push's patch off the main thread, then hand it to [onPatch]; [done] gets null when taken. */
+    private fun loadPush(c: Context, push: FeedbackWire.Push, done: (String?) -> Unit) {
+        chatIo.execute {
+            val got = try { loadPatch(push.patch) } catch (e: FeedbackWire.PatchCheckFailed) { null } catch (e: IOException) { null } catch (e: OutOfMemoryError) { null }
+            main.post {
+                if (got == null) { sendPushState(c, push.id, "failed", PATCH_UNCHECKED); done(PATCH_UNCHECKED); return@post }
+                val handler = onPatch
+                if (handler == null) { sendPushState(c, push.id, "unsupported"); done(PATCH_FAILED); return@post }
+                activePatch?.let { revertPatch(c, it) }
+                val took = try { handler(got) } catch (e: RuntimeException) { Log.w(TAG, "onPatch threw ${e.javaClass.simpleName}"); false }
+                if (!took) { sendPushState(c, push.id, "failed", PATCH_FAILED); done(PATCH_FAILED); return@post }
+                setActivePatch(c, got.id, null, push.id)
+                sendPushState(c, push.id, "applied")
+                done(null)
+            }
+        }
+    }
+
+    private fun sendPushState(c: Context, id: String, state: String, error: String? = null) {
+        val url = base() ?: return
+        chatIo.execute {
+            try {
+                http("POST", "$url/pushes/${enc(id)}/state", JSONObject().put("token", token(c)).put("state", state).put("error", error ?: JSONObject.NULL).toString())
+            } catch (e: IOException) { Log.w(TAG, "push state: ${e.javaClass.simpleName}") }
+        }
+    }
+
+    private fun appName(c: Context): String =
+        try { c.applicationInfo.loadLabel(c.packageManager).toString() } catch (e: RuntimeException) { "The app" }
 
     /** The manifest, then every bundle in it, each checked against its SHA-256. Off the main thread. */
     private fun loadPatch(p: FeedbackWire.Patch): AppDevFeedbackPatch {
@@ -2479,6 +2638,29 @@ internal object FeedbackWire {
         val build = build(o) ?: return null
         if (build.optJSONObject("patch") != null) return null
         return str(build, "link")
+    }
+
+    /** A push: a patch for some screens, put in at once ("apply") or after asking ("offer"). */
+    class Push(val id: String, val mode: String, val note: String, val at: Long, val patch: Patch)
+
+    /** GET …/pushes: this install's pushes, and the ids of the ones taken back. */
+    fun parsePushes(json: String): Pair<List<Push>, Set<String>> {
+        val o = JSONObject(json)
+        val out = ArrayList<Push>()
+        val arr = o.optJSONArray("pushes")
+        if (arr != null) for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            val id = str(p, "id") ?: continue
+            val patch = p.optJSONObject("patch") ?: continue
+            val pid = str(patch, "id") ?: continue
+            val manifest = str(patch, "manifest") ?: continue
+            val screens = ArrayList<String>()
+            patch.optJSONArray("screens")?.let { a -> for (j in 0 until a.length()) (a.opt(j) as? String)?.takeIf { it.isNotEmpty() }?.let { screens.add(it) } }
+            out.add(Push(id, if (str(p, "mode") == "apply") "apply" else "offer", str(p, "note") ?: "", p.optLong("at", 0L), Patch(pid, screens, manifest)))
+        }
+        val revoked = HashSet<String>()
+        o.optJSONArray("revoked")?.let { a -> for (i in 0 until a.length()) (a.opt(i) as? String)?.let { revoked.add(it) } }
+        return out to revoked
     }
 
     fun patch(o: JSONObject): Patch? {
