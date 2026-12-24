@@ -63,6 +63,7 @@ API (all on the main actor):
 | `AppDevFeedback.shakeEnabled` | `Bool`, default `true`. Set `false` to open the sheet only from your own button. |
 | `AppDevFeedback.voiceEnabled` | `Bool`, default `true`. Set `false` to hide the voice note button. |
 | `AppDevFeedback.askContact` | `Bool`, default `false`. `true` adds an optional "email or name" field. |
+| `AppDevFeedback.replay` | `(() -> String?)?`, default `nil`. Match apps: `{ MatchReplay.take() }` after `MatchReplay.start()` adds the person's steps on the screen, with personal details masked. They can read them, and leave them out, under "What's Sent". On Android: `MatchReplay::take`. |
 | `AppDevFeedback.identify(_:)` | Who is using the app (an account id or email; `nil` when signed out), so the makers can send Match updates to that person. Optional. |
 
 Shake gestures are detected by the SDK itself (a `UIWindow` motion hook); no AppDelegate changes are needed.
@@ -128,6 +129,7 @@ API (object `app.appdev.feedback.AppDevFeedback`):
 | `voiceSeconds` | number \| null | The voice note's length. |
 | `contact` | string \| null | Only if the person typed one (`askContact`). |
 | `at` | number | When it was made, ms since 1970. |
+| `matchReplay` | string, optional | JSON: what was done on the screen of a Match app, personal details already masked. Only when the app sets `AppDevFeedback.replay` and the person did not leave it out. `match replay` runs it again. |
 | `device` | object | `platform` (`"ios"` or `"android"`, required) and flat details: `os`, `osVersion`, `model`, `appVersion`, `build`, `locale`, `view` (the screen's class), `screen` {width, height, scale}, … Plain strings, numbers and booleans only. |
 
 At least one of `text`, `screenshot` or `voice` is required. Answers `201 {"id", "number"}`. Errors are

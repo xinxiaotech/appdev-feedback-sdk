@@ -205,6 +205,16 @@ object AppDevFeedback {
 
     /** Rewrites each report's JSON just before it is queued, e.g. to attach the Match screen on show. Off the main thread. */
     @JvmStatic @Volatile var reportTransform: (JSONObject) -> JSONObject = { it }
+
+    /**
+     * What was done on the screen being reported, as JSON, with personal details already masked: for a Match app,
+     * `MatchReplay::take`. Asked for on the main thread as the sheet opens. The person can read it and leave it out under
+     * "What's sent".
+     */
+    @JvmStatic @Volatile var replay: (() -> String?)? = null
+    private const val MAX_REPLAY = 400_000
+    private var takenReplay: String? = null
+    private var sendsReplay = true
     private var current: WeakReference<Activity>? = null
     private var isResumed = false
     private var showing = false
@@ -350,6 +360,8 @@ object AppDevFeedback {
         if (showing || !usable(activity)) return
         if (key == null) { Log.w(TAG, "call AppDevFeedback.start(...) first"); return }
         showing = true
+        takenReplay = try { replay?.invoke()?.takeIf { it.length <= MAX_REPLAY } } catch (e: RuntimeException) { null }
+        sendsReplay = true
         capture(activity) { shot ->
             if (!usable(activity)) { showing = false; return@capture }
             try {
@@ -395,6 +407,8 @@ object AppDevFeedback {
         val at = System.currentTimeMillis()
         val device = try { deviceInfo(activity) } catch (e: RuntimeException) { JSONObject().put("platform", "android") }
         val ctx = activity.applicationContext
+        val steps = if (sendsReplay) takenReplay else null
+        takenReplay = null
         io.execute {
             val jpeg = composite?.let {
                 val out = ByteArrayOutputStream()
@@ -409,6 +423,7 @@ object AppDevFeedback {
             }
             val raw = FeedbackWire.feedbackBody(token(ctx), note, jpeg, marked, who, at, device, audio, voiceSeconds)
             activePatch?.let { raw.put("activePatch", it) }
+            steps?.let { raw.put("matchReplay", it) }
             val body = (try { reportTransform(raw) } catch (e: RuntimeException) { Log.w(TAG, "reportTransform threw ${e.javaClass.simpleName}"); raw }).toString()
             val box = FeedbackWire.Outbox(outboxDir(ctx))
             val file = try { box.put(body, at) } catch (e: IOException) { null }
@@ -726,7 +741,8 @@ object AppDevFeedback {
 
         private fun consentNote(): CharSequence {
             val more = "What’s sent"
-            val with = if (voice != null) "this screen, your voice note and your device details" else "this screen and your device details"
+            val steps = if (takenReplay != null && sendsReplay) ", your steps on it" else ""
+            val with = if (voice != null) "this screen$steps, your voice note and your device details" else "this screen$steps and your device details"
             val note = SpannableStringBuilder("Goes to the makers of $app with $with. No account needed. ")
             val st = note.length
             note.append(more)
@@ -914,13 +930,30 @@ object AppDevFeedback {
             head("Your feedback")
             val v = voice
             s.append(if (v != null) "What you wrote, this screen with your marks, and your voice note (${clock(voiceMs)})\n\n" else "What you wrote, and this screen with your marks\n\n")
+            if (takenReplay != null) {
+                head("Your steps on this screen")
+                s.append(if (sendsReplay) "What you tapped here and what the screen was showing, so the makers can repeat it. Names, text and numbers are replaced on this phone first.\n\n" else "Left out\n\n")
+            }
             head("This phone")
             s.append("Model, Android version, language and region, network, battery, storage\n\n")
             head("The app")
             s.append("Version, installed from, screen, text size, appearance\n\n")
             s.append("When the makers answer, or have a test build with a fix, it shows here in $app the next time you open it, and you can write back.")
             try {
-                AlertDialog.Builder(activity).setTitle("What’s sent").setMessage(s).setPositiveButton("OK", null).show()
+                val dialog = AlertDialog.Builder(activity).setTitle("What’s sent").setMessage(s).setPositiveButton("OK", null)
+                if (takenReplay != null) {
+                    dialog.setNeutralButton(if (sendsReplay) "Leave steps out" else "Send steps") { _, _ -> sendsReplay = !sendsReplay; refresh(); whatsSent() }
+                    dialog.setNegativeButton("See steps") { _, _ -> seeSteps() }
+                }
+                dialog.show()
+            } catch (e: RuntimeException) { /* window gone */ }
+        }
+
+        private fun seeSteps() {
+            val raw = takenReplay ?: return
+            val nice = try { JSONObject(raw).toString(2) } catch (e: org.json.JSONException) { raw }
+            try {
+                AlertDialog.Builder(activity).setTitle("Your steps").setMessage(nice).setPositiveButton("Back") { _, _ -> whatsSent() }.show()
             } catch (e: RuntimeException) { /* window gone */ }
         }
 
