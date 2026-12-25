@@ -67,8 +67,10 @@ public enum AppDevFeedback {
         guard started, !presenting, conversationsNav?.presentingViewController == nil, let window = keyWindow(),
               let top = presenter(from: window.rootViewController) else { return }
         let shot = screenshot(of: window)           // before presenting anything
-        takenReplay = replay?().flatMap { $0.utf8.count <= maxReplay ? $0 : nil }
+        maskedReplay = takeReplay(state: false)
+        fullReplay = nil
         sendsReplay = true
+        sendsState = false
         willShow()
         let device = deviceInfo(window: window, view: viewName(top))
         presenting = true
@@ -85,12 +87,25 @@ public enum AppDevFeedback {
     /// Open "Your feedback": the reports sent from this install and the conversations about them, where people answer the makers.
     public static func showConversations() { openConversations(thread: nil) }
 
-    /// What was done on the screen being reported, as JSON, with personal details already masked: for a Match app,
-    /// `{ MatchReplay.take() }`. Asked for as the sheet opens. The person can read it and leave it out under "What's Sent".
-    public static var replay: (@MainActor () -> String?)?
+    /// What was done on the screen being reported, as JSON: for a Match app, `{ MatchReplay.take(state: $0) }`. Asked for with
+    /// `false` as the sheet opens: every value has to be masked then. Asked for with `true` only once the person chose to
+    /// include what the screen showed. They can read what goes, and leave it out, under "What's Sent".
+    public static var replay: (@MainActor (_ state: Bool) -> String?)?
     static let maxReplay = 400_000
-    static var takenReplay: String?
+    static var maskedReplay: String?
+    static var fullReplay: String?
     static var sendsReplay = true
+    /// Off for every new report: nobody sends values because they once did.
+    static var sendsState = false {
+        didSet {
+            guard sendsState, fullReplay == nil else { return }
+            fullReplay = takeReplay(state: true)
+            if fullReplay == nil { sendsState = false }
+        }
+    }
+    /// What goes, if steps go at all.
+    static var takenReplay: String? { sendsState ? fullReplay : maskedReplay }
+    private static func takeReplay(state: Bool) -> String? { replay?(state).flatMap { $0.utf8.count <= maxReplay ? $0 : nil } }
 
     /// Load a fix from the makers in place of the app's own bundles; return true when the app took it.
     /// Called on the main thread after "Try the fix", with bundles already downloaded and SHA-256 checked.
@@ -211,7 +226,8 @@ public enum AppDevFeedback {
     static func sheetFinished(_ result: FeedbackViewController.Result, device: Device) {
         let nav = currentSheet?.navigationController
         let steps = sendsReplay ? takenReplay : nil
-        takenReplay = nil
+        maskedReplay = nil
+        fullReplay = nil
         let done = {
             AppDevFeedback.presenting = false
             AppDevFeedback.presentNextReply()
@@ -886,7 +902,7 @@ struct Report: Encodable {
     var voice: String?          // base64 .m4a (AAC-LC, mono, 22.05 kHz, 32 kbps), at most 120 s
     var voiceSeconds: Double?
     var activePatch: String?    // the Match patch (mp_…) being tried when the report was made
-    var matchReplay: String? = nil  // JSON: what was done on the screen, personal details masked (AppDevFeedback.replay)
+    var matchReplay: String? = nil  // JSON: what was done on the screen, masked unless the person included the values (AppDevFeedback.replay)
 
     enum CodingKeys: String, CodingKey { case token, text, screenshot, marked, contact, at, device, voice, voiceSeconds, activePatch, matchReplay }
     func encode(to encoder: Encoder) throws {   // nil is sent as null, not left out
@@ -1341,7 +1357,7 @@ final class FeedbackViewController: UIViewController, UITextViewDelegate {
         textView.addSubview(placeholder)
         placeholder.translatesAutoresizingMaskIntoConstraints = false
 
-        let steps = AppDevFeedback.takenReplay == nil ? "" : ", your steps on it"
+        let steps = AppDevFeedback.maskedReplay == nil ? "" : ", your steps on it unless you leave them out"
         let with = voiceEnabled ? "this screen\(steps), your voice note if you record one," : "this screen\(steps)"
         let note = NSMutableAttributedString(
             string: "Goes to the makers of \(AppDevFeedback.appName) with \(with) and your device details. No account needed. ",
@@ -1746,12 +1762,13 @@ final class FeedbackViewController: UIViewController, UITextViewDelegate {
 final class WhatsSentViewController: UITableViewController {
     let sections: [(title: String, rows: [(String, String)], footer: String?)]
     let intro: String
-    static let stepsTitle = "Your steps on this screen"
+    static let stepsTitle = "Your steps"
+    private enum Step: Int { case send, state, see }
 
     init(device d: Device, voiceSeconds: Double? = nil) {
         let app = AppDevFeedback.appName
         let words = voiceSeconds == nil ? "your words" : "your words, your voice note"
-        intro = "With \(words) and the marked screen, these go to the makers of \(app) so they can find the problem. Never your name, contacts, location or anything else on the phone."
+        intro = "With \(words) and the marked screen, these go to the makers of \(app) so they can find the problem. Never your name, contacts, location or anything else on the phone\(AppDevFeedback.maskedReplay == nil ? "" : ", unless you include what the screen showed")."
         let lang = Locale.current.localizedString(forIdentifier: d.locale) ?? d.locale
         let network = ["wifi": "Wi-Fi", "cellular": "Cellular", "none": "Offline"][d.network] ?? "Unknown"
         var power = d.battery.map { "\(Int(($0 * 100).rounded()))%" + (d.charging == true ? " charging" : "") } ?? "Unknown"
@@ -1767,9 +1784,9 @@ final class WhatsSentViewController: UITableViewController {
             voice = [("Your voice note", [("Length", AppDevFeedback.clock(voiceSeconds))],
                       "The recording goes with the report as an audio file.")]
         }
-        let steps: [(title: String, rows: [(String, String)], footer: String?)] = AppDevFeedback.takenReplay == nil ? [] : [
-            (Self.stepsTitle, [("Send my steps", ""), ("See what is sent", "")],
-             "What you tapped here and what the screen was showing, so the makers can repeat it. Names, text and numbers are replaced on this phone first."),
+        let steps: [(title: String, rows: [(String, String)], footer: String?)] = AppDevFeedback.maskedReplay == nil ? [] : [
+            (Self.stepsTitle, [("Send my steps", ""), ("Include what the screen showed", ""), ("See what is sent", "")],
+             "What you tapped, so the makers can repeat it. Unless you include what the screen showed, every text, number and answer is masked on this phone first. If you include it, it goes as it is and may hold names, places and what you typed. Passwords stay masked."),
         ]
         sections = voice + steps + [
             ("This phone", [("Model", Self.modelName(d.model, simulator: d.simulator)),
@@ -1836,12 +1853,18 @@ final class WhatsSentViewController: UITableViewController {
         cell.accessoryView = nil
         cell.accessoryType = .none
         if sections[indexPath.section].title == Self.stepsTitle {
-            if indexPath.row == 0 {
+            if let step = Step(rawValue: indexPath.row), step != .see {
                 let toggle = UISwitch()
-                toggle.isOn = AppDevFeedback.sendsReplay
+                toggle.isOn = step == .send ? AppDevFeedback.sendsReplay : AppDevFeedback.sendsReplay && AppDevFeedback.sendsState
+                toggle.isEnabled = step == .send || AppDevFeedback.sendsReplay
                 toggle.accessibilityLabel = name
-                toggle.addAction(UIAction { action in
-                    AppDevFeedback.sendsReplay = (action.sender as? UISwitch)?.isOn ?? false
+                toggle.addAction(UIAction { [weak self] action in
+                    let on = (action.sender as? UISwitch)?.isOn ?? false
+                    if step == .state { AppDevFeedback.sendsState = on } else {
+                        AppDevFeedback.sendsReplay = on
+                        if !on { AppDevFeedback.sendsState = false }
+                    }
+                    self?.tableView.reloadSections([indexPath.section], with: .none)
                 }, for: .valueChanged)
                 cell.accessoryView = toggle
             } else {
@@ -1853,12 +1876,12 @@ final class WhatsSentViewController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool {
-        sections[indexPath.section].title == Self.stepsTitle && indexPath.row == 1
+        sections[indexPath.section].title == Self.stepsTitle && indexPath.row == Step.see.rawValue && AppDevFeedback.sendsReplay
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard sections[indexPath.section].title == Self.stepsTitle, indexPath.row == 1, let raw = AppDevFeedback.takenReplay else { return }
+        guard sections[indexPath.section].title == Self.stepsTitle, indexPath.row == Step.see.rawValue, AppDevFeedback.sendsReplay, let raw = AppDevFeedback.takenReplay else { return }
         let text = UITextView()
         text.isEditable = false
         text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)

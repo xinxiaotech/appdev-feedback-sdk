@@ -63,7 +63,7 @@ API (all on the main actor):
 | `AppDevFeedback.shakeEnabled` | `Bool`, default `true`. Set `false` to open the sheet only from your own button. |
 | `AppDevFeedback.voiceEnabled` | `Bool`, default `true`. Set `false` to hide the voice note button. |
 | `AppDevFeedback.askContact` | `Bool`, default `false`. `true` adds an optional "email or name" field. |
-| `AppDevFeedback.replay` | `(() -> String?)?`, default `nil`. Match apps: `{ MatchReplay.take() }` after `MatchReplay.start()` adds the person's steps on the screen, with personal details masked. They can read them, and leave them out, under "What's Sent". On Android: `MatchReplay::take`. |
+| `AppDevFeedback.replay` | `((_ state: Bool) -> String?)?`, default `nil`. Match apps: `{ MatchReplay.take(state: $0) }` after `MatchReplay.start()` adds the person's steps on the screen. Called with `false` when the sheet opens: every value must be masked then. Called with `true` only if the person turns on "Include what the screen showed", which is off for every new report. They can read what goes, and leave it out, under "What's Sent". On Android: `MatchReplay::take`. |
 | `AppDevFeedback.identify(_:)` | Who is using the app (an account id or email; `nil` when signed out), so the makers can send Match updates to that person. Optional. |
 
 Shake gestures are detected by the SDK itself (a `UIWindow` motion hook); no AppDelegate changes are needed.
@@ -129,7 +129,7 @@ API (object `app.appdev.feedback.AppDevFeedback`):
 | `voiceSeconds` | number \| null | The voice note's length. |
 | `contact` | string \| null | Only if the person typed one (`askContact`). |
 | `at` | number | When it was made, ms since 1970. |
-| `matchReplay` | string, optional | JSON: what was done on the screen of a Match app, personal details already masked. Only when the app sets `AppDevFeedback.replay` and the person did not leave it out. `match replay` runs it again. |
+| `matchReplay` | string, optional | JSON: what was done on the screen of a Match app, at most 400,000 characters. Only when the app sets `AppDevFeedback.replay` and the person did not leave it out. `"masked": true` in it: every value was masked on the phone. `"masked": false`: the person included the values, so treat it as personal data. `match replay` runs it again. |
 | `device` | object | `platform` (`"ios"` or `"android"`, required) and flat details: `os`, `osVersion`, `model`, `appVersion`, `build`, `locale`, `view` (the screen's class), `screen` {width, height, scale}, … Plain strings, numbers and booleans only. |
 
 At least one of `text`, `screenshot` or `voice` is required. Answers `201 {"id", "number"}`. Errors are
@@ -157,7 +157,8 @@ button in the feedback sheet) and let the person answer:
 The person's answers reach the maker on the Feedback panel and the API (`followUps` on each report) and, for a key
 connected to an AppDev app, its agent.
 
-No name, account, advertising id or location is collected. The SDKs show a "What's sent" list in the sheet.
+No name, account, advertising id or location is collected, unless the person writes it or includes what a Match app's screen
+showed (`matchReplay`). The SDKs show a "What's sent" list in the sheet.
 
 ## REST API (reading and answering reports)
 
